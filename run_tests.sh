@@ -14,6 +14,8 @@ if [ -z "${PG_CONFIG:-}" ]; then
     fi
 fi
 PG_BIN="$("$PG_CONFIG" --bindir)"
+PG_PKGLIBDIR="$("$PG_CONFIG" --pkglibdir)"
+PG_REGRESS="$PG_PKGLIBDIR/pgxs/src/test/regress/pg_regress"
 TEST_ROOT="/tmp/pgsc_test"
 
 cleanup() {
@@ -24,7 +26,7 @@ cleanup() {
 trap cleanup EXIT
 
 rm -rf "$TEST_ROOT"
-mkdir -p "$TEST_ROOT/data" "$TEST_ROOT/sock" "$TEST_ROOT/ext/extension"
+mkdir -p "$TEST_ROOT/data" "$TEST_ROOT/sock" "$TEST_ROOT/ext/extension" "$TEST_ROOT/regress"
 cp "$SCRIPT_DIR/pg_stat_columns.control" \
    "$SCRIPT_DIR/pg_stat_columns--0.9.sql" \
    "$TEST_ROOT/ext/extension/"
@@ -41,10 +43,17 @@ EOF
 
 "$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" start
 
-"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
-    -f "$SCRIPT_DIR/sql/pg_stat_columns.sql"
+echo "=== Running pg_regress ==="
+"$PG_REGRESS" \
+    --bindir="$PG_BIN" \
+    --host="$TEST_ROOT/sock" \
+    --user=postgres \
+    --use-existing \
+    --dbname=postgres \
+    --inputdir="$SCRIPT_DIR" \
+    --outputdir="$TEST_ROOT/regress" \
+    pg_stat_columns
 
-# Also verify persistence across a clean restart!
 echo "=== Testing persistence across server restart ==="
 "$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE EXTENSION pg_stat_columns;
@@ -57,9 +66,20 @@ SQL
 
 "$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" restart
 
-"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+PERSIST_OUT=$("$PG_BIN/psql" -At -F '|' -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 SELECT relname, attname, select_count, insert_count, update_count, select_rows, insert_rows, update_rows
 FROM pg_stat_columns
 WHERE relname = 'persist_test'
 ORDER BY attnum;
 SQL
+)
+EXPECTED_PERSIST=$'persist_test|id|2|1|0|50|25|0\npersist_test|val|1|1|1|25|25|10'
+if [ "$PERSIST_OUT" != "$EXPECTED_PERSIST" ]; then
+    echo "FAIL: persistence output mismatch!"
+    echo "Expected:"
+    echo "$EXPECTED_PERSIST"
+    echo "Actual:"
+    echo "$PERSIST_OUT"
+    exit 1
+fi
+echo "Persistence test PASSED"

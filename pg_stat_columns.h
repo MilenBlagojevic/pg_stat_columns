@@ -8,12 +8,14 @@
  * for user tables using PostgreSQL's Custom Cumulative Statistics API
  * (pgstat_register_kind).
  *
+ * Note: Per PostgreSQL header convention, callers must include "postgres.h"
+ * before including this header.
+ *
  *-------------------------------------------------------------------------
  */
 #ifndef PG_STAT_COLUMNS_H
 #define PG_STAT_COLUMNS_H
 
-#include "postgres.h"
 #include "access/attnum.h"
 #include "datatype/timestamp.h"
 #include "pgstat.h"
@@ -24,8 +26,8 @@
  * Custom cumulative stats kind ID.
  *
  * Uses PGSTAT_KIND_EXPERIMENTAL (24) during development. Before publishing a
- * release, reserve a dedicated ID in [PGSTAT_KIND_CUSTOM_MIN, PGSTAT_KIND_CUSTOM_MAX]
- * on https://wiki.postgresql.org/wiki/CustomCumulativeStats.
+ * release, reserve a dedicated ID in [25, 32] on
+ * https://wiki.postgresql.org/wiki/CustomCumulativeStats.
  */
 #define PGSTAT_KIND_COLUMNS		PGSTAT_KIND_EXPERIMENTAL
 
@@ -53,7 +55,6 @@ typedef struct PgStat_ColumnStats
 	TimestampTz last_select;
 	TimestampTz last_insert;
 	TimestampTz last_update;
-	TimestampTz stat_reset_timestamp;
 } PgStat_ColumnStats;
 
 /*
@@ -135,5 +136,7 @@ extern void pgsc_collect_stats(Oid filter_dboid, bool show_all_dbs,
 							   PgStat_ColumnSnapshotEntry **out_entries,
 							   int *out_count);
 extern uint64 pgsc_get_entry_count(void);
+extern uint64 pgsc_get_skipped_count(void);
+extern TimestampTz pgsc_get_stats_reset(void);
 
 #endif							/* PG_STAT_COLUMNS_H */

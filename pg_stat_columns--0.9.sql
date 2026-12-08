@@ -17,8 +17,7 @@ CREATE FUNCTION pg_stat_columns(
     OUT update_rows int8,
     OUT last_select timestamptz,
     OUT last_insert timestamptz,
-    OUT last_update timestamptz,
-    OUT stats_reset timestamptz
+    OUT last_update timestamptz
 )
 RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'pg_stat_columns'
@@ -40,8 +39,7 @@ SELECT
     s.update_rows,
     s.last_select,
     s.last_insert,
-    s.last_update,
-    s.stats_reset
+    s.last_update
 FROM pg_stat_columns(false) AS s
 LEFT JOIN pg_catalog.pg_class AS c ON c.oid = s.relid
 LEFT JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -63,12 +61,11 @@ SELECT
     s.update_rows,
     s.last_select,
     s.last_insert,
-    s.last_update,
-    s.stats_reset
+    s.last_update
 FROM pg_stat_columns(true) AS s
 LEFT JOIN pg_catalog.pg_database AS d ON d.oid = s.dbid;
 
--- Reset statistics (all, per database, per table, or per column)
+-- Reset statistics (drops all entries or entries matching the given filters)
 CREATE FUNCTION pg_stat_columns_reset(
     dbid oid DEFAULT NULL,
     relid oid DEFAULT NULL,
@@ -82,6 +79,8 @@ LANGUAGE C VOLATILE PARALLEL SAFE;
 CREATE FUNCTION pg_stat_columns_info(
     OUT entry_count int8,
     OUT max_entries int4,
+    OUT skipped int8,
+    OUT stats_reset timestamptz,
     OUT stats_kind int4
 )
 RETURNS record

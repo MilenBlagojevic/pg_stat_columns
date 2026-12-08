@@ -1,12 +1,15 @@
 # pg_stat_columns (0.9)
 
-A PostgreSQL 19+ C extension that tracks per-column `SELECT`, `INSERT`, and `UPDATE` statement counts, actual row counts (`select_rows`, `insert_rows`, `update_rows`), and last-seen timestamps for user tables using PostgreSQL's **Custom Cumulative Statistics API** (`pgstat_register_kind`), modeled on `pganalyze/pg_stat_plans`.
+A PostgreSQL 19+ C extension that tracks per-column `SELECT`, `INSERT`, and `UPDATE` statement counts, row counts (`select_rows`, `insert_rows`, `update_rows`), and last-seen timestamps for user tables using PostgreSQL's **Custom Cumulative Statistics API** (`pgstat_register_kind`), modeled on `pganalyze/pg_stat_plans`.
 
 ## How It Works
 
-* **Zero custom shared-memory allocator:** Registers a variable-numbered custom stats kind (`PGSTAT_KIND_COLUMNS`) with PostgreSQL 19's built-in `dshash`-backed cumulative statistics subsystem (`pgstat_register_kind`), including backend-local pending accumulation (`flush_pending_cb`) and clean-restart persistence (`write_to_file = true`).
+* **Native `pgstats` integration:** Registers a variable-numbered custom stats kind (`PGSTAT_KIND_COLUMNS`) with PostgreSQL 19's built-in `dshash`-backed cumulative statistics subsystem (`pgstat_register_kind`), including backend-local pending accumulation (`flush_pending_cb`) and clean-restart persistence (`write_to_file = true`).
 * **Collision-free 64-bit key:** Packs `(Oid relid, AttrNumber attnum)` directly into PostgreSQL 19's `uint64 PgStat_HashKey.objid` alongside `MyDatabaseId`.
-* **Single-pass low-overhead hook:** Hooks `ExecutorRun_hook` (skipping `EXPLAIN`-only plans and failed statements), reads `rte->relkind` and already-open `estate->es_relations[]` directly (no extra locks or syscache lookups), captures per-table + index row deltas from PostgreSQL's own `pgstat` relation counters, and records statement counts, row counts, and timestamps in one pass.
+* **Accurate executor instrumentation:**
+  * `ExecutorRun_hook` reads `rte->relkind` and already-open `estate->es_relations[]`, snapshots live per-table + index + leaf-partition (`PlannedStmt->appendRelations`) counters via `pgstat_fetch_pending_entry()`, merges multiple aliases of the same table (self-joins) into one slot, and records statement counts, row counts, and statement-start timestamps in one pass.
+  * `ExecutorFinish_hook` and `ProcessUtility_hook` maintain `nesting_level` so statements inside `CALL`, `DO` blocks, and `AFTER` triggers are properly treated as nested under `track = 'top'`, while also capturing rows produced by unconsumed data-modifying CTEs (`ExecPostprocessPlan`).
+  * Parallel workers record their own row deltas without inflating statement counts or timestamps.
 * **User tables only:** Tracks ordinary tables (`'r'`) and partitioned tables (`'p'`); excludes views (including `pg_stat_columns` itself), sequences, indexes, TOAST, and system catalogs (unless `pg_stat_columns.track_catalogs = on`). Queries through user views credit the underlying user table's columns directly.
 * **Transactional cleanup:** Hooks `object_access_hook` (`OAT_DROP`) and calls `pgstat_drop_transactional()` so `ALTER TABLE ... DROP COLUMN` and `DROP TABLE` clean up stats on commit (and preserve them on rollback).
 
@@ -29,9 +32,23 @@ Then enable the SQL views and functions in each database:
 CREATE EXTENSION pg_stat_columns;
 ```
 
+## Uninstalling Safely
+
+> **Important:** Because `pg_stat_columns` persists its entries in PostgreSQL's `pgstat.stat` file (`write_to_file = true`), removing `pg_stat_columns` from `shared_preload_libraries` while entries still exist on disk will cause PostgreSQL to reject `pgstat.stat` at startup (`could not find information of kind for entry 24/...`), **resetting all built-in cumulative cluster statistics** (such as `pg_stat_user_tables`).
+
+To uninstall cleanly without losing built-in cluster statistics:
+
+1. Drop all `pg_stat_columns` entries:
+   ```sql
+   SELECT pg_stat_columns_reset();
+   DROP EXTENSION pg_stat_columns;
+   ```
+2. Perform a **clean restart** of PostgreSQL (still with `pg_stat_columns` in `shared_preload_libraries`) so `pgstat.stat` is rewritten with zero `pg_stat_columns` entries.
+3. Remove `pg_stat_columns` from `shared_preload_libraries` and restart PostgreSQL.
+
 ## Running Tests & Benchmarks
 
-* **Integration tests** (temporary PG 19 cluster, no global install required):
+* **Regression & persistence tests** (`pg_regress` against `expected/pg_stat_columns.out` + clean-restart persistence check in a temporary PG 19 cluster, no global install required):
   ```bash
   ./run_tests.sh
   ```
@@ -45,16 +62,6 @@ CREATE EXTENSION pg_stat_columns;
   brew install lima
   limactl start --name=rocky9-pg19 lima/rocky9-pg19.yaml
   limactl shell rocky9-pg19
-
-  # Inside the VM: sync your latest macOS edits, compile, and run tests
-  rsync -a --delete --exclude '*.o' --exclude '*.dylib' --exclude '*.so' --exclude '.git' \
-    /Users/milen/pg_stat_columns/ ~/pg_stat_columns/
-  cd ~/pg_stat_columns && make clean all && ./run_tests.sh
-
-  # Optionally install into the VM's system PostgreSQL 19
-  sudo make PG_CONFIG=/usr/pgsql-19/bin/pg_config install
-  sudo /usr/pgsql-19/bin/postgresql-19-setup initdb
-  sudo systemctl enable --now postgresql-19
   ```
 
 ## Benchmarks (8 Clients)
@@ -72,17 +79,16 @@ Measured on **PostgreSQL 19.0** (Homebrew, Apple M3 Pro 12-core, macOS 27.2.1) w
 
 ### Memory & Contention Footprint
 
-* **Shared memory (`dshash` / DSA):** ~160–200 bytes per tracked column (`PgStatShared_HashEntry` + `PgStatShared_Common` + 80-byte `PgStat_ColumnStats`).
+* **Shared memory (`dshash` / DSA):** ~150–190 bytes per tracked column (`PgStatShared_HashEntry` + `PgStatShared_Common` + 72-byte `PgStat_ColumnStats`), plus one 24-byte shared state struct for `skipped` and `stats_reset`.
   * Default `pg_stat_columns.max = 10000`: **~2 MB** max shared memory.
   * `pg_stat_columns.max = 100000`: **~20 MB** max shared memory.
-  * Once `pg_stat_columns.max` is reached, existing entries keep updating while new columns are skipped until entries are dropped or reset.
-* **Per-backend local memory:** ~120 bytes per distinct column touched by that backend (`PgStat_EntryRef` + 72-byte `PgStat_ColumnPending`; pending allocations are freed automatically after each flush).
-* **On-disk stats file (`pgstat.stat`):** ~96 bytes per tracked column (~1 MB per 10,000 columns), persisted only on clean shutdown when `write_to_file = true`.
+  * `pg_stat_columns.max` is a **soft, cluster-wide** limit (concurrent backends can slightly race past it, and entries across all databases count toward it). Once reached, existing entries keep updating while untracked keys are cached locally as skipped (avoiding repeated shared `dshash` locks) and counted in `pg_stat_columns_info().skipped`.
+* **Per-backend local memory:** ~120 bytes per distinct column touched by that backend (`PgStat_EntryRef` + 72-byte `PgStat_ColumnPending`; pending allocations are freed automatically after each flush), plus a 4 KB local skipped-key cache.
+* **On-disk stats file (`pgstat.stat`):** ~88 bytes per tracked column (~0.9 MB per 10,000 columns), persisted on clean shutdown.
 * **Lock contention:**
   * **Query execution:** Zero shared-memory locks in steady state (updates hit backend-local `pgStatEntryRefHash`).
   * **Stats flush:** Per-entry `LWLock` acquired only during periodic `pgstat_report_stat()` flushes (~500 ms interval at transaction end), using `nowait = true` on the first pass so contended entries never stall backends.
   * **Reading `pg_stat_columns`:** Briefly takes shared `dshash` partition locks while copying stats structs into backend-local memory, then releases all locks before joining `pg_class` / `pg_attribute`.
-* **Tuning knob:** Set `pg_stat_columns.track_timestamps = off` to skip `GetCurrentTimestamp()` if timestamps are not needed.
 
 ## Views & Functions
 
@@ -90,10 +96,10 @@ Measured on **PostgreSQL 19.0** (Homebrew, Apple M3 Pro 12-core, macOS 27.2.1) w
   * `relid`, `schemaname`, `relname`, `attnum`, `attname`
   * `select_count`, `insert_count`, `update_count` (executed statement counts)
   * `select_rows`, `insert_rows`, `update_rows` (rows read/inserted/updated while targeting the column)
-  * `last_select`, `last_insert`, `last_update`, `stats_reset`
+  * `last_select`, `last_insert`, `last_update`
 * **`pg_stat_columns_all`** — Cluster-wide view across all databases (requires `pg_read_all_stats`).
-* **`pg_stat_columns_reset(dbid oid DEFAULT NULL, relid oid DEFAULT NULL, attnum int2 DEFAULT NULL)`** — Drops all entries or entries matching the supplied filters.
-* **`pg_stat_columns_info()`** — Returns `(entry_count, max_entries, stats_kind)`.
+* **`pg_stat_columns_reset(dbid oid DEFAULT NULL, relid oid DEFAULT NULL, attnum int2 DEFAULT NULL)`** — Drops all entries (also resetting `skipped` and updating `stats_reset` in `pg_stat_columns_info()`) or drops entries matching the supplied filters.
+* **`pg_stat_columns_info()`** — Returns `(entry_count, max_entries, skipped, stats_reset, stats_kind)`.
 
 ### Example: Find Columns Never Updated
 
@@ -125,18 +131,19 @@ ORDER BY update_rows, c.relname, a.attnum;
 
 ## Configuration (GUCs)
 
-| Parameter | Default | Description |
-| --- | --- | --- |
-| `pg_stat_columns.track` | `'top'` | `'none'`, `'top'` (top-level statements only), or `'all'` (includes statements inside functions/triggers). |
-| `pg_stat_columns.max` | `10000` | Maximum number of tracked column entries in shared memory (`100`–`1000000`). |
-| `pg_stat_columns.track_catalogs` | `off` | Include system catalog tables (`relid < FirstNormalObjectId`). |
-| `pg_stat_columns.track_timestamps` | `on` | Track `last_select`, `last_insert`, and `last_update` timestamps. |
-| `pg_stat_columns.track_defaults` | `on` | On `INSERT`, also credit columns populated via `DEFAULT` (including `serial`/`bigserial`), `IDENTITY`, or `GENERATED ... STORED` (excludes `VIRTUAL` generated columns). |
+| Parameter | Context | Default | Description |
+| --- | --- | --- | --- |
+| `pg_stat_columns.track` | `superuser` | `'top'` | `'none'`, `'top'` (top-level statements only), or `'all'` (includes statements inside functions, procedures, `DO` blocks, and triggers). |
+| `pg_stat_columns.max` | `sighup` | `10000` | Soft cluster-wide limit on tracked column entries in shared memory (`100`–`1000000`). |
+| `pg_stat_columns.track_catalogs` | `superuser` | `off` | Include system catalog tables (`relid < FirstNormalObjectId`). |
+| `pg_stat_columns.track_timestamps` | `superuser` | `on` | Track `last_select`, `last_insert`, and `last_update` timestamps (uses `GetCurrentStatementStartTimestamp()`). |
+| `pg_stat_columns.track_defaults` | `superuser` | `on` | On `INSERT`, also credit columns populated via `DEFAULT` (including `serial`/`bigserial`), `IDENTITY`, or `GENERATED ... STORED` (excludes `VIRTUAL` generated columns). |
 
 ## Notes & Limitations
 
-* **Custom Stats Kind ID:** Uses `PGSTAT_KIND_EXPERIMENTAL` (`24`) by default. Before deploying alongside other custom-stats extensions or publishing a release, reserve a dedicated ID in `[24, 32]` on the [PostgreSQL CustomCumulativeStats wiki](https://wiki.postgresql.org/wiki/CustomCumulativeStats) and update `PGSTAT_KIND_COLUMNS` in `pg_stat_columns.h`.
-* **Row count semantics:** `select_rows` counts table/index tuples read (`seq_tup_read + idx_tup_fetch`, with index-only scan and partitioned-table fallbacks); `insert_rows` and `update_rows` count actual heap tuples inserted/updated (including `ON CONFLICT DO UPDATE` and modifying CTEs). `COPY` (a utility command) is not tracked.
+* **Custom Stats Kind ID:** Uses `PGSTAT_KIND_EXPERIMENTAL` (`24`) by default. Before deploying alongside other experimental custom-stats extensions or publishing a `1.0` release, reserve a dedicated ID in `[25, 32]` on the [PostgreSQL CustomCumulativeStats wiki](https://wiki.postgresql.org/wiki/CustomCumulativeStats) and update `PGSTAT_KIND_COLUMNS` in `pg_stat_columns.h`.
+* **`select_rows` semantics:** Counts tuples scanned/fetched from the table and its indexes (`seq_tup_read + idx_tup_fetch`, plus index `tuples_returned` for Index-Only Scans). For example, a Sequential Scan over a 1,000-row table with `WHERE b > 990` records `select_rows = 1000` (all 1,000 visible tuples evaluated), whereas an Index Scan matching 10 rows records `select_rows = 10`.
+* **Not tracked:** Materialized views (`'m'`), foreign tables (`'f'`), `COPY FROM` (utility statement), and logical replication apply workers (which do not run through `ExecutorRun`). `INSERT` row counts for partitioned targets rely on `es_processed` (which does not separate `INSERT` vs `UPDATE` rows for `ON CONFLICT DO UPDATE` / `MERGE` on partitioned tables without child `appendRelations`).
 * **Pending flush delay:** Like built-in `pg_stat_user_tables`, counters accumulate locally per backend and flush at transaction end; call `SELECT pg_stat_force_next_flush();` if you want immediate visibility in interactive testing.
 
 ## License

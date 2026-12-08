@@ -5,23 +5,29 @@
  *		actual selected/inserted/updated row counts for user tables using
  *		PostgreSQL 19's Custom Cumulative Statistics API.
  *
- * Hot-path design (modeled on pganalyze/pg_stat_plans):
- *   - Single ExecutorRun_hook records statement counts, timestamps, and
- *     per-table row deltas in one pass (no ExecutorEnd_hook work).
- *   - Reads rte->relkind and estate->es_relations[] directly (zero syscache
- *     lookups, zero extra relation_open/LockAcquire, zero RelationGetIndexList
- *     copies when rel->rd_indexvalid is set).
- *   - Zero-allocation single-bitmap fast paths for pure SELECT / INSERT / UPDATE.
- *   - object_access_hook transactionally drops stats on DROP COLUMN / DROP TABLE.
+ * Architecture:
+ *   - ExecutorRun_hook: captures per-table + leaf-partition row deltas via
+ *     PostgreSQL's live pending relation stats (zero palloc copy), merges
+ *     multiple RTEs of the same table (self-joins) into one slot, and records
+ *     statement counts, row counts, and statement-start timestamps in one pass.
+ *   - ExecutorFinish_hook: increments nesting_level for AFTER triggers and
+ *     captures any rows produced by unconsumed data-modifying CTEs.
+ *   - ProcessUtility_hook: increments nesting_level so statements inside
+ *     CALL / DO blocks are treated as nested under track = 'top'.
+ *   - Parallel workers: record their own row deltas without inflating
+ *     statement counts or timestamps.
+ *   - object_access_hook: transactionally drops stats on DROP COLUMN / DROP TABLE.
  *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/relation.h"
 #include "access/sysattr.h"
 #include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/objectaccess.h"
@@ -31,7 +37,9 @@
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
 #include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
+#include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -62,18 +70,22 @@ static const struct config_enum_entry track_options[] = {
 };
 
 /*
- * Per-relation tuple counter snapshot taken across a single ExecutorRun call.
- * Inline arrays keep common queries (<= 8 tables, <= 8 indexes/table) free
- * of any heap allocations.
+ * Inline capacities keep typical queries free of heap allocations.
  */
-#define PGSC_INLINE_RELS 8
-#define PGSC_INLINE_IDXS 8
+#define PGSC_INLINE_SLOTS	8
+#define PGSC_INLINE_PHYS	8
+#define PGSC_INLINE_IDXS	8
+#define PGSC_INLINE_RTES	32
 
-typedef struct PgscRelSnapshot
+/*
+ * One physical heap relation (either a regular table or a leaf partition
+ * mapped to a parent logical slot via PlannedStmt->appendRelations).
+ */
+typedef struct PgscPhysRel
 {
 	Oid			relid;
 	Relation	rel;			/* borrowed from estate->es_relations (may be NULL) */
-	bool		is_partitioned;
+	int			slot_idx;		/* owning logical PgscLogicalSlot index */
 	bool		idx_overflow;	/* true if table has > PGSC_INLINE_IDXS indexes */
 	int			nidxs;
 	Oid			idxoids[PGSC_INLINE_IDXS];
@@ -85,33 +97,50 @@ typedef struct PgscRelSnapshot
 	int64		child_idx_ret;
 	int64		child_ins;
 	int64		child_upd;
-} PgscRelSnapshot;
+} PgscPhysRel;
 
-/* Per-RTEPermissionInfo entry bound directly to its PgscRelSnapshot index */
-typedef struct PgscPermBind
+/*
+ * One logical tracked table per query (multiple RTEs of the same table in
+ * a self-join merge their bitmaps into a single slot).
+ */
+typedef struct PgscLogicalSlot
 {
-	const RTEPermissionInfo *perminfo;
-	int			slot_idx;
-} PgscPermBind;
+	Oid			relid;
+	Relation	rel;			/* borrowed from estate->es_relations (may be NULL) */
+	bool		is_partitioned;
+	bool		record_this;	/* false for empty-bitmap nested subtraction slots */
+	bool		need_defaults;	/* track_defaults && ACL_INSERT */
+	bool		bms_owned;		/* true if sel/ins/upd bitmaps were copied/merged */
+	int			nphys;			/* number of PgscPhysRel entries mapped here */
+	Bitmapset  *selectedCols;
+	Bitmapset  *insertedCols;
+	Bitmapset  *updatedCols;
+	int64		sel_delta;
+	int64		idx_ret_delta;
+	int64		ins_delta;
+	int64		upd_delta;
+} PgscLogicalSlot;
 
 typedef struct PgscRunFrame
 {
 	struct PgscRunFrame *prev;
-	int			nrels;
-	int			maxrels;
-	PgscRelSnapshot inline_rels[PGSC_INLINE_RELS];
-	PgscRelSnapshot *rels;
-	int			nbinds;
-	int			maxbinds;
-	PgscPermBind inline_binds[PGSC_INLINE_RELS];
-	PgscPermBind *binds;
+	int			nslots;
+	int			maxslots;
+	PgscLogicalSlot inline_slots[PGSC_INLINE_SLOTS];
+	PgscLogicalSlot *slots;
+	int			nphys;
+	int			maxphys;
+	PgscPhysRel inline_phys[PGSC_INLINE_PHYS];
+	PgscPhysRel *phys;
 } PgscRunFrame;
 
 /* Saved hook values */
 static ExecutorRun_hook_type prev_ExecutorRun = NULL;
+static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
+static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static object_access_hook_type prev_object_access_hook = NULL;
 
-/* Current executor nesting depth and active row-delta stack */
+/* Current nesting depth and active row-delta stack */
 static int	nesting_level = 0;
 static PgscRunFrame *active_run_frame = NULL;
 
@@ -122,6 +151,15 @@ static bool pgsc_stats_registered = false;
 static void pgsc_ExecutorRun(QueryDesc *queryDesc,
 							 ScanDirection direction,
 							 uint64 count);
+static void pgsc_ExecutorFinish(QueryDesc *queryDesc);
+static void pgsc_ProcessUtility(PlannedStmt *pstmt,
+								const char *queryString,
+								bool readOnlyTree,
+								ProcessUtilityContext context,
+								ParamListInfo params,
+								QueryEnvironment *queryEnv,
+								DestReceiver *dest,
+								QueryCompletion *qc);
 static void pgsc_object_access(ObjectAccessType access,
 							   Oid classId,
 							   Oid objectId,
@@ -131,30 +169,35 @@ static void pgsc_object_access(ObjectAccessType access,
 /* Internal helpers */
 static inline bool pgsc_enabled(int nest_level);
 static inline bool pgsc_is_trackable_relkind(Oid relid, char relkind);
-static void pgsc_init_slot_indexes(PgscRelSnapshot *slot);
-static void pgsc_read_slot_siu(const PgscRelSnapshot *slot,
+static PgStat_TableStatus *pgsc_fetch_live_tabstat(Oid relid, Relation rel);
+static void pgsc_init_phys_indexes(PgscPhysRel *phys);
+static void pgsc_read_phys_siu(const PgscPhysRel *phys,
 							   int64 *sel, int64 *idx_ret,
 							   int64 *ins, int64 *upd);
-static int	pgsc_frame_find_rel_idx(const PgscRunFrame *frame, Oid relid);
-static int	pgsc_frame_get_or_add_rel(PgscRunFrame *frame, Oid relid,
-									  char relkind, Relation rel);
-static void pgsc_frame_add_bind(PgscRunFrame *frame,
-								const RTEPermissionInfo *perminfo,
-								int slot_idx);
-static void pgsc_record_whole_row(const RTEPermissionInfo *perminfo,
-								  Relation open_rel,
+static int	pgsc_frame_find_slot(const PgscRunFrame *frame, Oid relid);
+static int	pgsc_frame_get_or_add_slot(PgscRunFrame *frame, Oid relid,
+									   char relkind, Relation rel);
+static void pgsc_slot_merge_perminfo(PgscLogicalSlot *slot,
+									 const RTEPermissionInfo *perminfo);
+static void pgsc_frame_add_phys(PgscRunFrame *frame, int slot_idx,
+								Oid relid, Relation rel);
+static bool pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
+							   bool track_this, bool dml_only);
+static void pgsc_finish_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
+							  bool track_this, bool count_stmts,
+							  bool is_worker);
+static void pgsc_cleanup_frame(PgscRunFrame *frame);
+static void pgsc_record_whole_row(const PgscLogicalSlot *slot,
 								  int64 sel_stmts, int64 ins_stmts, int64 upd_stmts,
 								  int64 sel_rows, int64 ins_rows, int64 upd_rows,
 								  TimestampTz now);
-static void pgsc_record_insert_defaults(const RTEPermissionInfo *perminfo,
-										Relation open_rel,
+static void pgsc_record_insert_defaults(const PgscLogicalSlot *slot,
 										int64 ins_stmts, int64 ins_rows,
 										TimestampTz now);
-static void pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
-								 Relation open_rel,
-								 bool count_stmts,
-								 int64 sel_rows, int64 ins_rows, int64 upd_rows,
-								 TimestampTz now);
+static void pgsc_record_slot(const PgscLogicalSlot *slot,
+							 bool count_stmts,
+							 int64 sel_rows, int64 ins_rows, int64 upd_rows,
+							 TimestampTz now);
 
 /* SQL-callable functions */
 PG_FUNCTION_INFO_V1(pg_stat_columns);
@@ -214,7 +257,7 @@ _PG_init(void)
 							10000,
 							100,
 							1000000,
-							PGC_SUSET,
+							PGC_SIGHUP,
 							0,
 							NULL,
 							NULL,
@@ -267,7 +310,7 @@ _PG_init(void)
 
 	MarkGUCPrefixReserved("pg_stat_columns");
 
-	/* Register our custom cumulative stats kind with pgstats */
+	/* Register our custom cumulative stats kind and shared state */
 	pgsc_register_stats_kind();
 	pgsc_stats_registered = true;
 
@@ -275,32 +318,68 @@ _PG_init(void)
 	prev_ExecutorRun = ExecutorRun_hook;
 	ExecutorRun_hook = pgsc_ExecutorRun;
 
+	prev_ExecutorFinish = ExecutorFinish_hook;
+	ExecutorFinish_hook = pgsc_ExecutorFinish;
+
+	prev_ProcessUtility = ProcessUtility_hook;
+	ProcessUtility_hook = pgsc_ProcessUtility;
+
 	prev_object_access_hook = object_access_hook;
 	object_access_hook = pgsc_object_access;
 }
 
 /*
- * Populate inline index OID cache on a slot using the already-open Relation
- * (zero lock traffic and zero list_copy when rel->rd_indexvalid is true).
+ * Fetch the live backend-local PgStat_TableStatus directly without palloc().
+ */
+static PgStat_TableStatus *
+pgsc_fetch_live_tabstat(Oid relid, Relation rel)
+{
+	PgStat_EntryRef *entry_ref;
+
+	if (rel != NULL && rel->pgstat_info != NULL)
+		return rel->pgstat_info;
+
+	entry_ref = pgstat_fetch_pending_entry(PGSTAT_KIND_RELATION,
+										   MyDatabaseId,
+										   (uint64) relid);
+	if (entry_ref != NULL)
+		return (PgStat_TableStatus *) entry_ref->pending;
+
+	/* Fallback for shared catalogs when pg_stat_columns.track_catalogs = on */
+	if (pgsc_track_catalogs && relid < FirstNormalObjectId)
+	{
+		entry_ref = pgstat_fetch_pending_entry(PGSTAT_KIND_RELATION,
+											   InvalidOid,
+											   (uint64) relid);
+		if (entry_ref != NULL)
+			return (PgStat_TableStatus *) entry_ref->pending;
+	}
+
+	return NULL;
+}
+
+/*
+ * Populate inline index OID cache on a physical relation using the
+ * already-open Relation (no list_copy when rel->rd_indexvalid is true).
  */
 static void
-pgsc_init_slot_indexes(PgscRelSnapshot *slot)
+pgsc_init_phys_indexes(PgscPhysRel *phys)
 {
-	Relation	rel = slot->rel;
+	Relation	rel = phys->rel;
 	bool		opened_here = false;
 	List	   *idxlist = NIL;
 	bool		free_idxlist = false;
 	ListCell   *lc;
 
-	slot->nidxs = 0;
-	slot->idx_overflow = false;
+	phys->nidxs = 0;
+	phys->idx_overflow = false;
 
-	if (slot->is_partitioned || !pgstat_track_counts)
+	if (!pgstat_track_counts)
 		return;
 
 	if (rel == NULL)
 	{
-		rel = try_relation_open(slot->relid, AccessShareLock);
+		rel = try_relation_open(phys->relid, AccessShareLock);
 		if (rel == NULL)
 			return;
 		opened_here = true;
@@ -318,12 +397,12 @@ pgsc_init_slot_indexes(PgscRelSnapshot *slot)
 
 	foreach(lc, idxlist)
 	{
-		if (slot->nidxs >= PGSC_INLINE_IDXS)
+		if (phys->nidxs >= PGSC_INLINE_IDXS)
 		{
-			slot->idx_overflow = true;
+			phys->idx_overflow = true;
 			break;
 		}
-		slot->idxoids[slot->nidxs++] = lfirst_oid(lc);
+		phys->idxoids[phys->nidxs++] = lfirst_oid(lc);
 	}
 
 	if (free_idxlist)
@@ -333,8 +412,8 @@ pgsc_init_slot_indexes(PgscRelSnapshot *slot)
 }
 
 /*
- * Read the backend's current scan/fetch and insert/update tuple counters
- * for a slot (table + its indexes).
+ * Read the backend's live scan/fetch and insert/update tuple counters for
+ * one physical table and its indexes (zero palloc).
  *
  * Per pgstat.h:
  *   - table->tuples_returned  = Seq Scan rows (heap_getnext)
@@ -343,21 +422,15 @@ pgsc_init_slot_indexes(PgscRelSnapshot *slot)
  *   - index->tuples_returned  = Index entries returned (covers Index-Only Scans)
  */
 static void
-pgsc_read_slot_siu(const PgscRelSnapshot *slot,
+pgsc_read_phys_siu(const PgscPhysRel *phys,
 				   int64 *sel, int64 *idx_ret,
 				   int64 *ins, int64 *upd)
 {
-	PgStat_TableStatus *ts;
+	PgStat_TableStatus *ts = pgsc_fetch_live_tabstat(phys->relid, phys->rel);
 	int64		total_sel = 0;
 	int64		total_idx_ret = 0;
 	int64		total_ins = 0;
 	int64		total_upd = 0;
-
-	/* Fast path: read rel->pgstat_info directly when already associated */
-	if (slot->rel != NULL && slot->rel->pgstat_info != NULL)
-		ts = slot->rel->pgstat_info;
-	else
-		ts = find_tabstat_entry(slot->relid);
 
 	if (ts != NULL)
 	{
@@ -374,11 +447,11 @@ pgsc_read_slot_siu(const PgscRelSnapshot *slot,
 		}
 	}
 
-	if (!slot->idx_overflow)
+	if (!phys->idx_overflow)
 	{
-		for (int i = 0; i < slot->nidxs; i++)
+		for (int i = 0; i < phys->nidxs; i++)
 		{
-			PgStat_TableStatus *its = find_tabstat_entry(slot->idxoids[i]);
+			PgStat_TableStatus *its = pgsc_fetch_live_tabstat(phys->idxoids[i], NULL);
 
 			if (its != NULL)
 			{
@@ -390,12 +463,12 @@ pgsc_read_slot_siu(const PgscRelSnapshot *slot,
 	else
 	{
 		/* Rare fallback for tables with > PGSC_INLINE_IDXS indexes */
-		Relation	rel = slot->rel;
+		Relation	rel = phys->rel;
 		bool		opened_here = false;
 
 		if (rel == NULL)
 		{
-			rel = try_relation_open(slot->relid, AccessShareLock);
+			rel = try_relation_open(phys->relid, AccessShareLock);
 			opened_here = (rel != NULL);
 		}
 
@@ -407,7 +480,7 @@ pgsc_read_slot_siu(const PgscRelSnapshot *slot,
 
 			foreach(lc, idxlist)
 			{
-				PgStat_TableStatus *its = find_tabstat_entry(lfirst_oid(lc));
+				PgStat_TableStatus *its = pgsc_fetch_live_tabstat(lfirst_oid(lc), NULL);
 
 				if (its != NULL)
 				{
@@ -430,102 +503,446 @@ pgsc_read_slot_siu(const PgscRelSnapshot *slot,
 }
 
 static int
-pgsc_frame_find_rel_idx(const PgscRunFrame *frame, Oid relid)
+pgsc_frame_find_slot(const PgscRunFrame *frame, Oid relid)
 {
-	for (int i = 0; i < frame->nrels; i++)
+	for (int i = 0; i < frame->nslots; i++)
 	{
-		if (frame->rels[i].relid == relid)
+		if (frame->slots[i].relid == relid)
 			return i;
 	}
 	return -1;
 }
 
 static int
-pgsc_frame_get_or_add_rel(PgscRunFrame *frame, Oid relid,
-						  char relkind, Relation rel)
+pgsc_frame_get_or_add_slot(PgscRunFrame *frame, Oid relid,
+						   char relkind, Relation rel)
 {
-	int			idx = pgsc_frame_find_rel_idx(frame, relid);
-	PgscRelSnapshot *slot;
+	int			idx = pgsc_frame_find_slot(frame, relid);
+	PgscLogicalSlot *slot;
 
 	if (idx >= 0)
 	{
-		if (frame->rels[idx].rel == NULL && rel != NULL)
-			frame->rels[idx].rel = rel;
+		if (frame->slots[idx].rel == NULL && rel != NULL)
+			frame->slots[idx].rel = rel;
 		return idx;
 	}
 
-	if (frame->nrels >= frame->maxrels)
+	if (frame->nslots >= frame->maxslots)
 	{
-		int			newmax = frame->maxrels * 2;
+		int			newmax = frame->maxslots * 2;
 
-		if (frame->rels == frame->inline_rels)
+		if (frame->slots == frame->inline_slots)
 		{
-			frame->rels = (PgscRelSnapshot *)
-				palloc(sizeof(PgscRelSnapshot) * newmax);
-			memcpy(frame->rels, frame->inline_rels,
-				   sizeof(PgscRelSnapshot) * frame->nrels);
+			frame->slots = (PgscLogicalSlot *)
+				palloc(sizeof(PgscLogicalSlot) * newmax);
+			memcpy(frame->slots, frame->inline_slots,
+				   sizeof(PgscLogicalSlot) * frame->nslots);
 		}
 		else
 		{
-			frame->rels = (PgscRelSnapshot *)
-				repalloc(frame->rels, sizeof(PgscRelSnapshot) * newmax);
+			frame->slots = (PgscLogicalSlot *)
+				repalloc(frame->slots, sizeof(PgscLogicalSlot) * newmax);
 		}
-		frame->maxrels = newmax;
+		frame->maxslots = newmax;
 	}
 
-	idx = frame->nrels++;
-	slot = &frame->rels[idx];
+	idx = frame->nslots++;
+	slot = &frame->slots[idx];
+	memset(slot, 0, sizeof(PgscLogicalSlot));
 	slot->relid = relid;
 	slot->rel = rel;
 	slot->is_partitioned = (relkind == RELKIND_PARTITIONED_TABLE);
-	slot->child_sel = 0;
-	slot->child_idx_ret = 0;
-	slot->child_ins = 0;
-	slot->child_upd = 0;
-
-	pgsc_init_slot_indexes(slot);
-
-	if (!slot->is_partitioned && pgstat_track_counts)
-		pgsc_read_slot_siu(slot, &slot->sel_before, &slot->idx_ret_before,
-						   &slot->ins_before, &slot->upd_before);
-	else
-	{
-		slot->sel_before = 0;
-		slot->idx_ret_before = 0;
-		slot->ins_before = 0;
-		slot->upd_before = 0;
-	}
 
 	return idx;
 }
 
+/*
+ * Merge an RTEPermissionInfo's column bitmaps into its logical slot.
+ * Zero-copy for the common single-RTE case; copies and unions only on
+ * self-joins where the same table appears multiple times in one query.
+ */
 static void
-pgsc_frame_add_bind(PgscRunFrame *frame,
-					const RTEPermissionInfo *perminfo,
-					int slot_idx)
+pgsc_slot_merge_perminfo(PgscLogicalSlot *slot, const RTEPermissionInfo *perminfo)
 {
-	if (frame->nbinds >= frame->maxbinds)
-	{
-		int			newmax = frame->maxbinds * 2;
+	bool		ins_def = (pgsc_track_defaults &&
+						   (perminfo->requiredPerms & ACL_INSERT) != 0);
 
-		if (frame->binds == frame->inline_binds)
+	if (!slot->record_this)
+	{
+		slot->selectedCols = perminfo->selectedCols;
+		slot->insertedCols = perminfo->insertedCols;
+		slot->updatedCols = perminfo->updatedCols;
+		slot->need_defaults = ins_def;
+		slot->bms_owned = false;
+		slot->record_this = true;
+		return;
+	}
+
+	/* Second+ RTE for the same table (self-join): switch to owned union bitmaps */
+	if (!slot->bms_owned)
+	{
+		slot->selectedCols = bms_copy(slot->selectedCols);
+		slot->insertedCols = bms_copy(slot->insertedCols);
+		slot->updatedCols = bms_copy(slot->updatedCols);
+		slot->bms_owned = true;
+	}
+
+	slot->selectedCols = bms_add_members(slot->selectedCols, perminfo->selectedCols);
+	slot->insertedCols = bms_add_members(slot->insertedCols, perminfo->insertedCols);
+	slot->updatedCols = bms_add_members(slot->updatedCols, perminfo->updatedCols);
+	slot->need_defaults |= ins_def;
+}
+
+/*
+ * Attach a physical heap table (regular table or leaf partition) to a slot,
+ * deduplicating by (slot_idx, relid) and snapshotting its initial counters.
+ */
+static void
+pgsc_frame_add_phys(PgscRunFrame *frame, int slot_idx,
+					Oid relid, Relation rel)
+{
+	PgscPhysRel *phys;
+
+	for (int i = 0; i < frame->nphys; i++)
+	{
+		if (frame->phys[i].slot_idx == slot_idx &&
+			frame->phys[i].relid == relid)
 		{
-			frame->binds = (PgscPermBind *)
-				palloc(sizeof(PgscPermBind) * newmax);
-			memcpy(frame->binds, frame->inline_binds,
-				   sizeof(PgscPermBind) * frame->nbinds);
+			if (frame->phys[i].rel == NULL && rel != NULL)
+				frame->phys[i].rel = rel;
+			return;
+		}
+	}
+
+	if (frame->nphys >= frame->maxphys)
+	{
+		int			newmax = frame->maxphys * 2;
+
+		if (frame->phys == frame->inline_phys)
+		{
+			frame->phys = (PgscPhysRel *)
+				palloc(sizeof(PgscPhysRel) * newmax);
+			memcpy(frame->phys, frame->inline_phys,
+				   sizeof(PgscPhysRel) * frame->nphys);
 		}
 		else
 		{
-			frame->binds = (PgscPermBind *)
-				repalloc(frame->binds, sizeof(PgscPermBind) * newmax);
+			frame->phys = (PgscPhysRel *)
+				repalloc(frame->phys, sizeof(PgscPhysRel) * newmax);
 		}
-		frame->maxbinds = newmax;
+		frame->maxphys = newmax;
 	}
 
-	frame->binds[frame->nbinds].perminfo = perminfo;
-	frame->binds[frame->nbinds].slot_idx = slot_idx;
-	frame->nbinds++;
+	phys = &frame->phys[frame->nphys++];
+	phys->relid = relid;
+	phys->rel = rel;
+	phys->slot_idx = slot_idx;
+	phys->child_sel = 0;
+	phys->child_idx_ret = 0;
+	phys->child_ins = 0;
+	phys->child_upd = 0;
+
+	pgsc_init_phys_indexes(phys);
+
+	if (pgstat_track_counts)
+		pgsc_read_phys_siu(phys, &phys->sel_before, &phys->idx_ret_before,
+						   &phys->ins_before, &phys->upd_before);
+	else
+	{
+		phys->sel_before = 0;
+		phys->idx_ret_before = 0;
+		phys->ins_before = 0;
+		phys->upd_before = 0;
+	}
+
+	frame->slots[slot_idx].nphys++;
+}
+
+/*
+ * Build a PgscRunFrame for queryDesc, snapshotting all relevant tables and
+ * leaf partitions (via PlannedStmt->appendRelations).
+ *
+ * When dml_only is true (called from ExecutorFinish for unconsumed modifying
+ * CTEs), only slots with INSERT or UPDATE activity are recorded.
+ */
+static bool
+pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
+				   bool track_this, bool dml_only)
+{
+	EState	   *estate;
+	List	   *permInfos;
+	int			nperm;
+	int			rtlen;
+	int			inline_rti_to_slot[PGSC_INLINE_RTES];
+	int		   *rti_to_slot = inline_rti_to_slot;
+	Index		rti = 0;
+	ListCell   *lc;
+
+	frame->prev = active_run_frame;
+	frame->nslots = 0;
+	frame->maxslots = PGSC_INLINE_SLOTS;
+	frame->slots = frame->inline_slots;
+	frame->nphys = 0;
+	frame->maxphys = PGSC_INLINE_PHYS;
+	frame->phys = frame->inline_phys;
+
+	if ((!track_this && active_run_frame == NULL) ||
+		queryDesc == NULL ||
+		queryDesc->plannedstmt == NULL ||
+		queryDesc->estate == NULL ||
+		(queryDesc->estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0 ||
+		queryDesc->plannedstmt->permInfos == NIL ||
+		!OidIsValid(MyDatabaseId))
+		return false;
+
+	estate = queryDesc->estate;
+	permInfos = queryDesc->plannedstmt->permInfos;
+	nperm = list_length(permInfos);
+	rtlen = list_length(estate->es_range_table);
+
+	if (rtlen + 1 > PGSC_INLINE_RTES)
+		rti_to_slot = (int *) palloc(sizeof(int) * (rtlen + 1));
+
+	for (int i = 0; i <= rtlen; i++)
+		rti_to_slot[i] = -1;
+
+	/*
+	 * Pass 1: walk es_range_table for RTEs with permission infos.
+	 * Even when column bitmaps are empty (e.g. SELECT count(*), DELETE),
+	 * create a non-recording slot if an outer frame is active so nested
+	 * scans/modifications are subtracted from the outer frame.
+	 */
+	foreach(lc, estate->es_range_table)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		RTEPermissionInfo *perminfo;
+		Relation	open_rel;
+		bool		has_dml;
+		bool		has_work;
+		int			slot_idx;
+
+		rti++;
+
+		if (rte->perminfoindex == 0 || (int) rte->perminfoindex > nperm)
+			continue;
+
+		if (!pgsc_is_trackable_relkind(rte->relid, rte->relkind))
+			continue;
+
+		perminfo = list_nth_node(RTEPermissionInfo, permInfos,
+								 rte->perminfoindex - 1);
+
+		has_dml = !bms_is_empty(perminfo->insertedCols) ||
+			!bms_is_empty(perminfo->updatedCols) ||
+			(pgsc_track_defaults && (perminfo->requiredPerms & ACL_INSERT) != 0);
+
+		has_work = dml_only ? has_dml :
+			(has_dml || !bms_is_empty(perminfo->selectedCols));
+
+		if (!has_work && active_run_frame == NULL)
+			continue;
+
+		open_rel = (estate->es_relations != NULL &&
+					rti <= estate->es_range_table_size) ?
+			estate->es_relations[rti - 1] : NULL;
+
+		slot_idx = pgsc_frame_get_or_add_slot(frame, perminfo->relid,
+											  rte->relkind, open_rel);
+		rti_to_slot[rti] = slot_idx;
+
+		if (has_work)
+			pgsc_slot_merge_perminfo(&frame->slots[slot_idx], perminfo);
+
+		if (rte->relkind == RELKIND_RELATION)
+			pgsc_frame_add_phys(frame, slot_idx, perminfo->relid, open_rel);
+	}
+
+	/*
+	 * Pass 2: map partitioned/inherited leaf children via appendRelations so
+	 * partitioned tables sum actual child tabstat deltas instead of relying
+	 * on whole-query es_processed.
+	 */
+	if (frame->nslots > 0 && queryDesc->plannedstmt->appendRelations != NIL)
+	{
+		Index		inline_parent_of[PGSC_INLINE_RTES];
+		Index	   *parent_of = inline_parent_of;
+
+		if (rtlen + 1 > PGSC_INLINE_RTES)
+			parent_of = (Index *) palloc0(sizeof(Index) * (rtlen + 1));
+		else
+			memset(parent_of, 0, sizeof(Index) * (rtlen + 1));
+
+		foreach(lc, queryDesc->plannedstmt->appendRelations)
+		{
+			AppendRelInfo *appinfo = lfirst_node(AppendRelInfo, lc);
+
+			if ((int) appinfo->child_relid <= rtlen &&
+				(int) appinfo->parent_relid <= rtlen)
+				parent_of[appinfo->child_relid] = appinfo->parent_relid;
+		}
+
+		foreach(lc, queryDesc->plannedstmt->appendRelations)
+		{
+			AppendRelInfo *appinfo = lfirst_node(AppendRelInfo, lc);
+			Index		root_rti = appinfo->parent_relid;
+			int			parent_slot_idx;
+			RangeTblEntry *child_rte;
+			Relation	child_rel;
+
+			if ((int) appinfo->child_relid > rtlen ||
+				(int) appinfo->parent_relid > rtlen)
+				continue;
+
+			/* Walk to root parent in case of multi-level sub-partitioning */
+			while (root_rti <= (Index) rtlen && parent_of[root_rti] != 0)
+				root_rti = parent_of[root_rti];
+
+			if ((int) root_rti > rtlen)
+				continue;
+
+			parent_slot_idx = rti_to_slot[root_rti];
+			if (parent_slot_idx < 0)
+				continue;
+
+			child_rte = list_nth_node(RangeTblEntry, estate->es_range_table,
+									  appinfo->child_relid - 1);
+			if (child_rte->relkind != RELKIND_RELATION)
+				continue;
+
+			child_rel = (estate->es_relations != NULL &&
+						 appinfo->child_relid <= estate->es_range_table_size) ?
+				estate->es_relations[appinfo->child_relid - 1] : NULL;
+
+			pgsc_frame_add_phys(frame, parent_slot_idx, child_rte->relid, child_rel);
+		}
+
+		if (parent_of != inline_parent_of)
+			pfree(parent_of);
+	}
+
+	if (rti_to_slot != inline_rti_to_slot)
+		pfree(rti_to_slot);
+
+	return (frame->nslots > 0);
+}
+
+/*
+ * Compute deltas across all physical relations in frame, propagate raw deltas
+ * to any enclosing frame, and record merged logical slots once per statement.
+ */
+static void
+pgsc_finish_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
+				  bool track_this, bool count_stmts, bool is_worker)
+{
+	int64		es_rows = (int64) queryDesc->estate->es_processed;
+	CmdType		cmd = queryDesc->plannedstmt->commandType;
+	TimestampTz now = (track_this && count_stmts && !is_worker && pgsc_track_timestamps) ?
+		GetCurrentStatementStartTimestamp() : 0;
+
+	/* First pass: compute physical deltas, propagate to parent, sum into slots */
+	for (int i = 0; i < frame->nphys; i++)
+	{
+		PgscPhysRel *phys = &frame->phys[i];
+		int64		raw_sel = 0;
+		int64		raw_idx_ret = 0;
+		int64		raw_ins = 0;
+		int64		raw_upd = 0;
+		PgscLogicalSlot *slot = &frame->slots[phys->slot_idx];
+
+		if (pgstat_track_counts)
+		{
+			int64		sel_after = 0;
+			int64		idx_ret_after = 0;
+			int64		ins_after = 0;
+			int64		upd_after = 0;
+
+			pgsc_read_phys_siu(phys, &sel_after, &idx_ret_after,
+							   &ins_after, &upd_after);
+			raw_sel = (sel_after > phys->sel_before) ? (sel_after - phys->sel_before) : 0;
+			raw_idx_ret = (idx_ret_after > phys->idx_ret_before) ? (idx_ret_after - phys->idx_ret_before) : 0;
+			raw_ins = (ins_after > phys->ins_before) ? (ins_after - phys->ins_before) : 0;
+			raw_upd = (upd_after > phys->upd_before) ? (upd_after - phys->upd_before) : 0;
+		}
+
+		/* Propagate raw delta so any enclosing frame excludes nested work */
+		if (frame->prev != NULL &&
+			(raw_sel > 0 || raw_idx_ret > 0 || raw_ins > 0 || raw_upd > 0))
+		{
+			for (int j = 0; j < frame->prev->nphys; j++)
+			{
+				if (frame->prev->phys[j].relid == phys->relid)
+				{
+					frame->prev->phys[j].child_sel += raw_sel;
+					frame->prev->phys[j].child_idx_ret += raw_idx_ret;
+					frame->prev->phys[j].child_ins += raw_ins;
+					frame->prev->phys[j].child_upd += raw_upd;
+				}
+			}
+		}
+
+		slot->sel_delta += (raw_sel > phys->child_sel) ? (raw_sel - phys->child_sel) : 0;
+		slot->idx_ret_delta += (raw_idx_ret > phys->child_idx_ret) ? (raw_idx_ret - phys->child_idx_ret) : 0;
+		slot->ins_delta += (raw_ins > phys->child_ins) ? (raw_ins - phys->child_ins) : 0;
+		slot->upd_delta += (raw_upd > phys->child_upd) ? (raw_upd - phys->child_upd) : 0;
+	}
+
+	if (!track_this)
+		return;
+
+	/* Second pass: record each logical table once with merged bitmaps */
+	for (int i = 0; i < frame->nslots; i++)
+	{
+		PgscLogicalSlot *slot = &frame->slots[i];
+		int64		sel_rows;
+		int64		ins_rows;
+		int64		upd_rows;
+
+		if (!slot->record_this)
+			continue;
+
+		sel_rows = slot->sel_delta;
+		ins_rows = slot->ins_delta;
+		upd_rows = slot->upd_delta;
+
+		/* Index-Only Scans record index tuples_returned without heap fetches */
+		if (sel_rows == 0 && !bms_is_empty(slot->selectedCols) &&
+			slot->idx_ret_delta > 0)
+			sel_rows = slot->idx_ret_delta;
+
+		/*
+		 * For partitioned INSERT tuple routing (where child partitions are not
+		 * in appendRelations), use es_processed on the leader only.
+		 */
+		if (slot->is_partitioned && slot->nphys == 0 && !is_worker &&
+			cmd == CMD_INSERT &&
+			(!bms_is_empty(slot->insertedCols) || slot->need_defaults) &&
+			bms_is_empty(slot->updatedCols))
+		{
+			ins_rows = es_rows;
+		}
+
+		pgsc_record_slot(slot, count_stmts && !is_worker,
+						 sel_rows, ins_rows, upd_rows, now);
+	}
+}
+
+static void
+pgsc_cleanup_frame(PgscRunFrame *frame)
+{
+	for (int i = 0; i < frame->nslots; i++)
+	{
+		if (frame->slots[i].bms_owned)
+		{
+			bms_free(frame->slots[i].selectedCols);
+			bms_free(frame->slots[i].insertedCols);
+			bms_free(frame->slots[i].updatedCols);
+		}
+	}
+
+	if (frame->slots != frame->inline_slots)
+		pfree(frame->slots);
+	if (frame->phys != frame->inline_phys)
+		pfree(frame->phys);
 }
 
 /*
@@ -533,19 +950,18 @@ pgsc_frame_add_bind(PgscRunFrame *frame,
  * columns not already accounted for by an explicit per-column bit.
  */
 static void
-pgsc_record_whole_row(const RTEPermissionInfo *perminfo,
-					  Relation open_rel,
+pgsc_record_whole_row(const PgscLogicalSlot *slot,
 					  int64 sel_stmts, int64 ins_stmts, int64 upd_stmts,
 					  int64 sel_rows, int64 ins_rows, int64 upd_rows,
 					  TimestampTz now)
 {
-	Relation	rel = open_rel;
+	Relation	rel = slot->rel;
 	bool		opened_here = false;
 	TupleDesc	tupdesc;
 
 	if (rel == NULL)
 	{
-		rel = relation_open(perminfo->relid, AccessShareLock);
+		rel = relation_open(slot->relid, AccessShareLock);
 		opened_here = true;
 	}
 
@@ -563,13 +979,13 @@ pgsc_record_whole_row(const RTEPermissionInfo *perminfo,
 			continue;
 
 		bit = attr->attnum - FirstLowInvalidHeapAttributeNumber;
-		need_sel = (sel_stmts > 0 || sel_rows > 0) && !bms_is_member(bit, perminfo->selectedCols);
-		need_ins = (ins_stmts > 0 || ins_rows > 0) && !bms_is_member(bit, perminfo->insertedCols);
-		need_upd = (upd_stmts > 0 || upd_rows > 0) && !bms_is_member(bit, perminfo->updatedCols);
+		need_sel = (sel_stmts > 0 || sel_rows > 0) && !bms_is_member(bit, slot->selectedCols);
+		need_ins = (ins_stmts > 0 || ins_rows > 0) && !bms_is_member(bit, slot->insertedCols);
+		need_upd = (upd_stmts > 0 || upd_rows > 0) && !bms_is_member(bit, slot->updatedCols);
 
 		if (need_sel || need_ins || need_upd)
 			pgsc_record_column_op(MyDatabaseId,
-								  perminfo->relid,
+								  slot->relid,
 								  attr->attnum,
 								  need_sel ? sel_stmts : 0,
 								  need_ins ? ins_stmts : 0,
@@ -587,15 +1003,14 @@ pgsc_record_whole_row(const RTEPermissionInfo *perminfo,
 /*
  * Record columns populated automatically on INSERT via DEFAULT (including
  * serial/bigserial), IDENTITY, or GENERATED ... STORED that were not
- * explicitly listed in perminfo->insertedCols.
+ * explicitly listed in slot->insertedCols.
  */
 static void
-pgsc_record_insert_defaults(const RTEPermissionInfo *perminfo,
-							Relation open_rel,
+pgsc_record_insert_defaults(const PgscLogicalSlot *slot,
 							int64 ins_stmts, int64 ins_rows,
 							TimestampTz now)
 {
-	Relation	rel = open_rel;
+	Relation	rel = slot->rel;
 	bool		opened_here = false;
 	TupleDesc	tupdesc;
 
@@ -604,7 +1019,7 @@ pgsc_record_insert_defaults(const RTEPermissionInfo *perminfo,
 
 	if (rel == NULL)
 	{
-		rel = try_relation_open(perminfo->relid, AccessShareLock);
+		rel = try_relation_open(slot->relid, AccessShareLock);
 		if (rel == NULL)
 			return;
 		opened_here = true;
@@ -628,10 +1043,10 @@ pgsc_record_insert_defaults(const RTEPermissionInfo *perminfo,
 
 		/* Skip if already counted explicitly in insertedCols */
 		if (bms_is_member(attr->attnum - FirstLowInvalidHeapAttributeNumber,
-						  perminfo->insertedCols))
+						  slot->insertedCols))
 			continue;
 
-		pgsc_record_column_op(MyDatabaseId, perminfo->relid, attr->attnum,
+		pgsc_record_column_op(MyDatabaseId, slot->relid, attr->attnum,
 							  0, ins_stmts, 0, 0, ins_rows, 0, now);
 	}
 
@@ -641,54 +1056,50 @@ pgsc_record_insert_defaults(const RTEPermissionInfo *perminfo,
 
 /*
  * Record statement counts, row counts, and timestamps in a single pass for
- * one RTEPermissionInfo. Uses zero-allocation fast paths when only a single
- * operation bitmap is non-empty (pure SELECT, pure INSERT, or pure UPDATE).
+ * one merged logical slot. Uses zero-allocation fast paths when only a single
+ * operation bitmap is non-empty.
  */
 static void
-pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
-					 Relation open_rel,
-					 bool count_stmts,
-					 int64 sel_rows, int64 ins_rows, int64 upd_rows,
-					 TimestampTz now)
+pgsc_record_slot(const PgscLogicalSlot *slot,
+				 bool count_stmts,
+				 int64 sel_rows, int64 ins_rows, int64 upd_rows,
+				 TimestampTz now)
 {
-	bool		has_sel = !bms_is_empty(perminfo->selectedCols);
-	bool		has_ins = !bms_is_empty(perminfo->insertedCols);
-	bool		has_upd = !bms_is_empty(perminfo->updatedCols);
-	bool		need_defaults = (pgsc_track_defaults &&
-								 (perminfo->requiredPerms & ACL_INSERT) != 0);
+	bool		has_sel = !bms_is_empty(slot->selectedCols);
+	bool		has_ins = !bms_is_empty(slot->insertedCols);
+	bool		has_upd = !bms_is_empty(slot->updatedCols);
 	int64		stmt_inc = count_stmts ? 1 : 0;
 	int			col = -1;
 
 	/* Fast path 0: INSERT ... DEFAULT VALUES (all bitmaps empty) */
 	if (!has_sel && !has_ins && !has_upd)
 	{
-		if (need_defaults)
-			pgsc_record_insert_defaults(perminfo, open_rel, stmt_inc, ins_rows, now);
+		if (slot->need_defaults)
+			pgsc_record_insert_defaults(slot, stmt_inc, ins_rows, now);
 		return;
 	}
 
 	/* Fast path 1: pure SELECT (no bms_union allocation) */
-	if (has_sel && !has_ins && !has_upd && !need_defaults)
+	if (has_sel && !has_ins && !has_upd && !slot->need_defaults)
 	{
 		bool		whole_row = false;
 
 		if (stmt_inc == 0 && sel_rows <= 0)
 			return;
 
-		while ((col = bms_next_member(perminfo->selectedCols, col)) >= 0)
+		while ((col = bms_next_member(slot->selectedCols, col)) >= 0)
 		{
 			AttrNumber	attnum = (AttrNumber) (col + FirstLowInvalidHeapAttributeNumber);
 
 			if (attnum > 0)
-				pgsc_record_column_op(MyDatabaseId, perminfo->relid, attnum,
+				pgsc_record_column_op(MyDatabaseId, slot->relid, attnum,
 									  stmt_inc, 0, 0, sel_rows, 0, 0, now);
 			else if (attnum == InvalidAttrNumber)
 				whole_row = true;
 		}
 
 		if (whole_row)
-			pgsc_record_whole_row(perminfo, open_rel,
-								  stmt_inc, 0, 0, sel_rows, 0, 0, now);
+			pgsc_record_whole_row(slot, stmt_inc, 0, 0, sel_rows, 0, 0, now);
 		return;
 	}
 
@@ -700,68 +1111,66 @@ pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
 		if (stmt_inc == 0 && ins_rows <= 0)
 			return;
 
-		while ((col = bms_next_member(perminfo->insertedCols, col)) >= 0)
+		while ((col = bms_next_member(slot->insertedCols, col)) >= 0)
 		{
 			AttrNumber	attnum = (AttrNumber) (col + FirstLowInvalidHeapAttributeNumber);
 
 			if (attnum > 0)
-				pgsc_record_column_op(MyDatabaseId, perminfo->relid, attnum,
+				pgsc_record_column_op(MyDatabaseId, slot->relid, attnum,
 									  0, stmt_inc, 0, 0, ins_rows, 0, now);
 			else if (attnum == InvalidAttrNumber)
 				whole_row = true;
 		}
 
 		if (whole_row)
-			pgsc_record_whole_row(perminfo, open_rel,
-								  0, stmt_inc, 0, 0, ins_rows, 0, now);
-		else if (need_defaults)
-			pgsc_record_insert_defaults(perminfo, open_rel, stmt_inc, ins_rows, now);
+			pgsc_record_whole_row(slot, 0, stmt_inc, 0, 0, ins_rows, 0, now);
+		else if (slot->need_defaults)
+			pgsc_record_insert_defaults(slot, stmt_inc, ins_rows, now);
 		return;
 	}
 
 	/* Fast path 3: pure UPDATE without reads (no bms_union allocation) */
-	if (has_upd && !has_sel && !has_ins && !need_defaults)
+	if (has_upd && !has_sel && !has_ins && !slot->need_defaults)
 	{
 		bool		whole_row = false;
 
 		if (stmt_inc == 0 && upd_rows <= 0)
 			return;
 
-		while ((col = bms_next_member(perminfo->updatedCols, col)) >= 0)
+		while ((col = bms_next_member(slot->updatedCols, col)) >= 0)
 		{
 			AttrNumber	attnum = (AttrNumber) (col + FirstLowInvalidHeapAttributeNumber);
 
 			if (attnum > 0)
-				pgsc_record_column_op(MyDatabaseId, perminfo->relid, attnum,
+				pgsc_record_column_op(MyDatabaseId, slot->relid, attnum,
 									  0, 0, stmt_inc, 0, 0, upd_rows, now);
 			else if (attnum == InvalidAttrNumber)
 				whole_row = true;
 		}
 
 		if (whole_row)
-			pgsc_record_whole_row(perminfo, open_rel,
-								  0, 0, stmt_inc, 0, 0, upd_rows, now);
+			pgsc_record_whole_row(slot, 0, 0, stmt_inc, 0, 0, upd_rows, now);
 		return;
 	}
 
 	/* General path: 2+ bitmaps non-empty (e.g. UPDATE ... WHERE, ON CONFLICT) */
 	{
-		Bitmapset  *all_cols = bms_union(perminfo->selectedCols, perminfo->insertedCols);
+		Bitmapset  *all_cols = bms_union(slot->selectedCols, slot->insertedCols);
 		bool		wr_sel = false;
 		bool		wr_ins = false;
 		bool		wr_upd = false;
 
-		all_cols = bms_add_members(all_cols, perminfo->updatedCols);
+		all_cols = bms_add_members(all_cols, slot->updatedCols);
 
 		while ((col = bms_next_member(all_cols, col)) >= 0)
 		{
 			AttrNumber	attnum = (AttrNumber) (col + FirstLowInvalidHeapAttributeNumber);
-			bool		is_sel = has_sel && bms_is_member(col, perminfo->selectedCols);
-			bool		is_ins = has_ins && bms_is_member(col, perminfo->insertedCols);
-			bool		is_upd = has_upd && bms_is_member(col, perminfo->updatedCols);
+			bool		is_sel = has_sel && bms_is_member(col, slot->selectedCols);
+			bool		is_ins = has_ins && bms_is_member(col, slot->insertedCols);
+			bool		is_upd = has_upd && bms_is_member(col, slot->updatedCols);
 
 			if (attnum > 0)
-				pgsc_record_column_op(MyDatabaseId, perminfo->relid, attnum,
+				pgsc_record_column_op(MyDatabaseId, slot->relid, attnum,
 									  is_sel ? stmt_inc : 0,
 									  is_ins ? stmt_inc : 0,
 									  is_upd ? stmt_inc : 0,
@@ -778,7 +1187,7 @@ pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
 		}
 
 		if (wr_sel || wr_ins || wr_upd)
-			pgsc_record_whole_row(perminfo, open_rel,
+			pgsc_record_whole_row(slot,
 								  wr_sel ? stmt_inc : 0,
 								  wr_ins ? stmt_inc : 0,
 								  wr_upd ? stmt_inc : 0,
@@ -787,17 +1196,17 @@ pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
 								  wr_upd ? upd_rows : 0,
 								  now);
 
-		if (need_defaults && !wr_ins)
-			pgsc_record_insert_defaults(perminfo, open_rel, stmt_inc, ins_rows, now);
+		if (slot->need_defaults && !wr_ins)
+			pgsc_record_insert_defaults(slot, stmt_inc, ins_rows, now);
 
 		bms_free(all_cols);
 	}
 }
 
 /*
- * ExecutorRun hook: maintain nesting_level, snapshot per-table counters before
- * execution, and record both statement counts and row deltas in a single pass
- * after execution succeeds.
+ * ExecutorRun hook: maintain nesting_level, snapshot per-table + leaf
+ * partition counters before execution, and record merged statement counts
+ * and row deltas in one pass after execution succeeds.
  */
 static void
 pgsc_ExecutorRun(QueryDesc *queryDesc,
@@ -807,76 +1216,11 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 	int			my_nest_level = nesting_level;
 	volatile bool track_this = pgsc_enabled(my_nest_level);
 	volatile bool first_run = (queryDesc != NULL && !queryDesc->already_executed);
+	volatile bool is_worker = IsParallelWorker();
 	volatile bool need_snapshot = false;
 	PgscRunFrame frame;
 
-	frame.prev = active_run_frame;
-	frame.nrels = 0;
-	frame.maxrels = PGSC_INLINE_RELS;
-	frame.rels = frame.inline_rels;
-	frame.nbinds = 0;
-	frame.maxbinds = PGSC_INLINE_RELS;
-	frame.binds = frame.inline_binds;
-
-	/*
-	 * Snapshot any user tables touched by this query if either this call
-	 * is tracked OR an outer tracked call is active (so we can subtract rows
-	 * touched by nested triggers/functions on the same table).
-	 */
-	if ((track_this || active_run_frame != NULL) &&
-		queryDesc != NULL &&
-		queryDesc->plannedstmt != NULL &&
-		queryDesc->estate != NULL &&
-		(queryDesc->estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY) == 0 &&
-		queryDesc->plannedstmt->permInfos != NIL &&
-		OidIsValid(MyDatabaseId))
-	{
-		EState	   *estate = queryDesc->estate;
-		List	   *permInfos = queryDesc->plannedstmt->permInfos;
-		int			nperm = list_length(permInfos);
-		Index		rti = 0;
-		ListCell   *lc;
-
-		/*
-		 * Walk es_range_table once to grab rte->relkind and already-open
-		 * estate->es_relations[] without any syscache or lock overhead.
-		 */
-		foreach(lc, estate->es_range_table)
-		{
-			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
-			RTEPermissionInfo *perminfo;
-			Relation	open_rel;
-			int			slot_idx;
-
-			rti++;
-
-			if (rte->perminfoindex == 0 || (int) rte->perminfoindex > nperm)
-				continue;
-
-			if (!pgsc_is_trackable_relkind(rte->relid, rte->relkind))
-				continue;
-
-			perminfo = list_nth_node(RTEPermissionInfo, permInfos,
-									 rte->perminfoindex - 1);
-
-			if (bms_is_empty(perminfo->selectedCols) &&
-				bms_is_empty(perminfo->insertedCols) &&
-				bms_is_empty(perminfo->updatedCols) &&
-				!(pgsc_track_defaults && (perminfo->requiredPerms & ACL_INSERT)))
-				continue;
-
-			open_rel = (estate->es_relations != NULL &&
-						rti <= estate->es_range_table_size) ?
-				estate->es_relations[rti - 1] : NULL;
-
-			slot_idx = pgsc_frame_get_or_add_rel(&frame, perminfo->relid,
-												 rte->relkind, open_rel);
-			pgsc_frame_add_bind(&frame, perminfo, slot_idx);
-		}
-
-		need_snapshot = (frame.nrels > 0);
-	}
-
+	need_snapshot = pgsc_prepare_frame(&frame, queryDesc, track_this, false);
 	if (need_snapshot)
 		active_run_frame = &frame;
 
@@ -889,122 +1233,91 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 			standard_ExecutorRun(queryDesc, direction, count);
 
 		if (need_snapshot)
-		{
-			int64		es_rows = (int64) queryDesc->estate->es_processed;
-			CmdType		cmd = queryDesc->plannedstmt->commandType;
-			TimestampTz now = (track_this && first_run && pgsc_track_timestamps) ?
-				GetCurrentTimestamp() : 0;
-
-			/* First pass: compute raw deltas & propagate to parent frame */
-			for (int i = 0; i < frame.nrels; i++)
-			{
-				PgscRelSnapshot *slot = &frame.rels[i];
-				int64		raw_sel = 0;
-				int64		raw_idx_ret = 0;
-				int64		raw_ins = 0;
-				int64		raw_upd = 0;
-
-				if (!slot->is_partitioned && pgstat_track_counts)
-				{
-					int64		sel_after = 0;
-					int64		idx_ret_after = 0;
-					int64		ins_after = 0;
-					int64		upd_after = 0;
-
-					pgsc_read_slot_siu(slot, &sel_after, &idx_ret_after,
-									   &ins_after, &upd_after);
-					raw_sel = (sel_after > slot->sel_before) ? (sel_after - slot->sel_before) : 0;
-					raw_idx_ret = (idx_ret_after > slot->idx_ret_before) ? (idx_ret_after - slot->idx_ret_before) : 0;
-					raw_ins = (ins_after > slot->ins_before) ? (ins_after - slot->ins_before) : 0;
-					raw_upd = (upd_after > slot->upd_before) ? (upd_after - slot->upd_before) : 0;
-				}
-
-				/* Propagate raw delta so any active outer frame excludes it */
-				if (frame.prev != NULL &&
-					(raw_sel > 0 || raw_idx_ret > 0 || raw_ins > 0 || raw_upd > 0))
-				{
-					int			pidx = pgsc_frame_find_rel_idx(frame.prev, slot->relid);
-
-					if (pidx >= 0)
-					{
-						PgscRelSnapshot *parent = &frame.prev->rels[pidx];
-
-						parent->child_sel += raw_sel;
-						parent->child_idx_ret += raw_idx_ret;
-						parent->child_ins += raw_ins;
-						parent->child_upd += raw_upd;
-					}
-				}
-
-				/* Store net delta (this frame only) back in *_before fields */
-				slot->sel_before = (raw_sel > slot->child_sel) ? (raw_sel - slot->child_sel) : 0;
-				slot->idx_ret_before = (raw_idx_ret > slot->child_idx_ret) ? (raw_idx_ret - slot->child_idx_ret) : 0;
-				slot->ins_before = (raw_ins > slot->child_ins) ? (raw_ins - slot->child_ins) : 0;
-				slot->upd_before = (raw_upd > slot->child_upd) ? (raw_upd - slot->child_upd) : 0;
-			}
-
-			/* Second pass: record statement counts + row counts in one pass */
-			if (track_this)
-			{
-				for (int i = 0; i < frame.nbinds; i++)
-				{
-					const RTEPermissionInfo *perminfo = frame.binds[i].perminfo;
-					PgscRelSnapshot *slot = &frame.rels[frame.binds[i].slot_idx];
-					int64		sel_rows;
-					int64		ins_rows;
-					int64		upd_rows;
-
-					if (!slot->is_partitioned && pgstat_track_counts)
-					{
-						sel_rows = slot->sel_before;
-						ins_rows = slot->ins_before;
-						upd_rows = slot->upd_before;
-
-						/*
-						 * Index-Only Scans do not touch heap tuples (so
-						 * heap returned + heap fetched + idx fetched stays 0);
-						 * use index tuples_returned (or es_processed fallback).
-						 */
-						if (sel_rows == 0 && !bms_is_empty(perminfo->selectedCols))
-						{
-							if (slot->idx_ret_before > 0)
-								sel_rows = slot->idx_ret_before;
-							else if (cmd == CMD_SELECT && es_rows > 0)
-								sel_rows = es_rows;
-						}
-					}
-					else
-					{
-						/*
-						 * Partitioned tables have no heap of their own (and
-						 * when track_counts = off, tabstat is not populated);
-						 * fall back to es_processed for straightforward DML/SELECT.
-						 */
-						sel_rows = (cmd == CMD_SELECT &&
-									!bms_is_empty(perminfo->selectedCols)) ? es_rows : 0;
-						ins_rows = (cmd == CMD_INSERT &&
-									(!bms_is_empty(perminfo->insertedCols) ||
-									 (pgsc_track_defaults && (perminfo->requiredPerms & ACL_INSERT))) &&
-									bms_is_empty(perminfo->updatedCols)) ? es_rows : 0;
-						upd_rows = (cmd == CMD_UPDATE &&
-									!bms_is_empty(perminfo->updatedCols)) ? es_rows : 0;
-					}
-
-					pgsc_record_perminfo(perminfo, slot->rel, first_run,
-										 sel_rows, ins_rows, upd_rows, now);
-				}
-			}
-		}
+			pgsc_finish_frame(&frame, queryDesc, track_this, first_run, is_worker);
 	}
 	PG_FINALLY();
 	{
 		nesting_level--;
 		if (need_snapshot)
 			active_run_frame = frame.prev;
-		if (frame.rels != frame.inline_rels)
-			pfree(frame.rels);
-		if (frame.binds != frame.inline_binds)
-			pfree(frame.binds);
+		pgsc_cleanup_frame(&frame);
+	}
+	PG_END_TRY();
+}
+
+/*
+ * ExecutorFinish hook: increment nesting_level so AFTER triggers are treated
+ * as nested under track = 'top', and capture any rows produced by unconsumed
+ * data-modifying CTEs finished in ExecPostprocessPlan().
+ */
+static void
+pgsc_ExecutorFinish(QueryDesc *queryDesc)
+{
+	int			my_nest_level = nesting_level;
+	volatile bool track_this = pgsc_enabled(my_nest_level);
+	volatile bool is_worker = IsParallelWorker();
+	volatile bool need_snapshot = false;
+	PgscRunFrame frame;
+
+	if (queryDesc != NULL &&
+		queryDesc->plannedstmt != NULL &&
+		queryDesc->plannedstmt->hasModifyingCTE)
+	{
+		need_snapshot = pgsc_prepare_frame(&frame, queryDesc, track_this, true);
+		if (need_snapshot)
+			active_run_frame = &frame;
+	}
+
+	nesting_level++;
+	PG_TRY();
+	{
+		if (prev_ExecutorFinish)
+			prev_ExecutorFinish(queryDesc);
+		else
+			standard_ExecutorFinish(queryDesc);
+
+		if (need_snapshot)
+			pgsc_finish_frame(&frame, queryDesc, track_this, false, is_worker);
+	}
+	PG_FINALLY();
+	{
+		nesting_level--;
+		if (need_snapshot)
+		{
+			active_run_frame = frame.prev;
+			pgsc_cleanup_frame(&frame);
+		}
+	}
+	PG_END_TRY();
+}
+
+/*
+ * ProcessUtility hook: increment nesting_level so statements inside CALL
+ * procedures and DO blocks are treated as nested under track = 'top'.
+ */
+static void
+pgsc_ProcessUtility(PlannedStmt *pstmt,
+					const char *queryString,
+					bool readOnlyTree,
+					ProcessUtilityContext context,
+					ParamListInfo params,
+					QueryEnvironment *queryEnv,
+					DestReceiver *dest,
+					QueryCompletion *qc)
+{
+	nesting_level++;
+	PG_TRY();
+	{
+		if (prev_ProcessUtility)
+			prev_ProcessUtility(pstmt, queryString, readOnlyTree,
+								context, params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree,
+									context, params, queryEnv, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		nesting_level--;
 	}
 	PG_END_TRY();
 }
@@ -1025,21 +1338,30 @@ pgsc_object_access(ObjectAccessType access,
 	if (!pgsc_stats_registered || access != OAT_DROP)
 		return;
 
-	if (classId == RelationRelationId && OidIsValid(MyDatabaseId))
-	{
-		if (subId > 0)
-		{
-			/* Single column dropped (ALTER TABLE ... DROP COLUMN) */
-			pgsc_drop_column_stat_transactional(MyDatabaseId,
-												objectId,
-												(AttrNumber) subId);
-		}
-		else if (subId == 0)
-		{
-			/* Entire relation dropped: clean up any tracked column entries */
-			Relation	rel = try_relation_open(objectId, AccessShareLock);
+	if (classId != RelationRelationId || !OidIsValid(MyDatabaseId))
+		return;
 
-			if (rel != NULL)
+	/* Fast exit if no column stats exist at all */
+	if (pgsc_get_entry_count() == 0)
+		return;
+
+	if (subId > 0)
+	{
+		/* Single column dropped (ALTER TABLE ... DROP COLUMN) */
+		pgsc_drop_column_stat_transactional(MyDatabaseId,
+											objectId,
+											(AttrNumber) subId);
+	}
+	else if (subId == 0)
+	{
+		/* Only scan attributes for trackable table kinds (skip indexes, sequences, TOAST) */
+		Relation	rel = try_relation_open(objectId, AccessShareLock);
+
+		if (rel != NULL)
+		{
+			char		relkind = rel->rd_rel->relkind;
+
+			if (relkind == RELKIND_RELATION || relkind == RELKIND_PARTITIONED_TABLE)
 			{
 				TupleDesc	tupdesc = RelationGetDescr(rel);
 
@@ -1051,8 +1373,8 @@ pgsc_object_access(ObjectAccessType access,
 														objectId,
 														attr->attnum);
 				}
-				relation_close(rel, AccessShareLock);
 			}
+			relation_close(rel, AccessShareLock);
 		}
 	}
 }
@@ -1063,7 +1385,7 @@ pgsc_object_access(ObjectAccessType access,
 Datum
 pg_stat_columns(PG_FUNCTION_ARGS)
 {
-#define PGSC_COLS 13
+#define PGSC_COLS 12
 	bool		show_all_dbs = PG_GETARG_BOOL(0);
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	PgStat_ColumnSnapshotEntry *entries = NULL;
@@ -1119,11 +1441,6 @@ pg_stat_columns(PG_FUNCTION_ARGS)
 		else
 			nulls[11] = true;
 
-		if (e->stats.stat_reset_timestamp != 0)
-			values[12] = TimestampTzGetDatum(e->stats.stat_reset_timestamp);
-		else
-			nulls[12] = true;
-
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
 
@@ -1163,10 +1480,11 @@ pg_stat_columns_reset(PG_FUNCTION_ARGS)
 Datum
 pg_stat_columns_info(PG_FUNCTION_ARGS)
 {
-#define PGSC_INFO_COLS 3
+#define PGSC_INFO_COLS 5
 	TupleDesc	tupdesc;
 	Datum		values[PGSC_INFO_COLS];
 	bool		nulls[PGSC_INFO_COLS];
+	TimestampTz reset_ts;
 
 	if (!pgsc_stats_registered)
 		ereport(ERROR,
@@ -1176,10 +1494,20 @@ pg_stat_columns_info(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
 
+	memset(values, 0, sizeof(values));
 	memset(nulls, 0, sizeof(nulls));
+
 	values[0] = Int64GetDatum((int64) pgsc_get_entry_count());
 	values[1] = Int32GetDatum(pgsc_max);
-	values[2] = Int32GetDatum((int32) PGSTAT_KIND_COLUMNS);
+	values[2] = Int64GetDatum((int64) pgsc_get_skipped_count());
+
+	reset_ts = pgsc_get_stats_reset();
+	if (reset_ts != 0)
+		values[3] = TimestampTzGetDatum(reset_ts);
+	else
+		nulls[3] = true;
+
+	values[4] = Int32GetDatum((int32) PGSTAT_KIND_COLUMNS);
 
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 #undef PGSC_INFO_COLS
