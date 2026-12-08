@@ -1,0 +1,5 @@
+# pg_stat_columns extension
+comment = 'track per-column SELECT, INSERT, and UPDATE statistics'
+default_version = '0.9'
+module_pathname = '$libdir/pg_stat_columns'
+relocatable = true

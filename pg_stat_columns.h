@@ -1,0 +1,138 @@
+/*-------------------------------------------------------------------------
+ *
+ * pg_stat_columns.h
+ *		Shared definitions for pg_stat_columns (PostgreSQL 19+).
+ *
+ * Tracks per-column SELECT, INSERT, and UPDATE statement counts,
+ * actual selected/inserted/updated row counts, and last-seen timestamps
+ * for user tables using PostgreSQL's Custom Cumulative Statistics API
+ * (pgstat_register_kind).
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef PG_STAT_COLUMNS_H
+#define PG_STAT_COLUMNS_H
+
+#include "postgres.h"
+#include "access/attnum.h"
+#include "datatype/timestamp.h"
+#include "pgstat.h"
+#include "utils/pgstat_internal.h"
+#include "utils/pgstat_kind.h"
+
+/*
+ * Custom cumulative stats kind ID.
+ *
+ * Uses PGSTAT_KIND_EXPERIMENTAL (24) during development. Before publishing a
+ * release, reserve a dedicated ID in [PGSTAT_KIND_CUSTOM_MIN, PGSTAT_KIND_CUSTOM_MAX]
+ * on https://wiki.postgresql.org/wiki/CustomCumulativeStats.
+ */
+#define PGSTAT_KIND_COLUMNS		PGSTAT_KIND_EXPERIMENTAL
+
+#define PGSC_VERSION			"0.9"
+
+/* Tracking scope GUC values (mirrors pg_stat_plans / pg_stat_statements) */
+typedef enum PgscTrackLevel
+{
+	PGSC_TRACK_NONE = 0,		/* track no statements */
+	PGSC_TRACK_TOP,				/* track only top-level statements */
+	PGSC_TRACK_ALL,				/* track top-level and nested statements */
+} PgscTrackLevel;
+
+/*
+ * Cumulative counters persisted per (dboid, relid, attnum).
+ */
+typedef struct PgStat_ColumnStats
+{
+	PgStat_Counter select_count;
+	PgStat_Counter insert_count;
+	PgStat_Counter update_count;
+	PgStat_Counter select_rows;
+	PgStat_Counter insert_rows;
+	PgStat_Counter update_rows;
+	TimestampTz last_select;
+	TimestampTz last_insert;
+	TimestampTz last_update;
+	TimestampTz stat_reset_timestamp;
+} PgStat_ColumnStats;
+
+/*
+ * Shared-memory entry body pointed to by PgStatShared_HashEntry->body.
+ * Must start with PgStatShared_Common.
+ */
+typedef struct PgStatShared_Column
+{
+	PgStatShared_Common header;
+	PgStat_ColumnStats stats;
+} PgStatShared_Column;
+
+/*
+ * Backend-local pending accumulator flushed on pgstat_report_stat().
+ */
+typedef struct PgStat_ColumnPending
+{
+	PgStat_Counter select_count;
+	PgStat_Counter insert_count;
+	PgStat_Counter update_count;
+	PgStat_Counter select_rows;
+	PgStat_Counter insert_rows;
+	PgStat_Counter update_rows;
+	TimestampTz last_select;
+	TimestampTz last_insert;
+	TimestampTz last_update;
+} PgStat_ColumnPending;
+
+/*
+ * Snapshot record returned by pgsc_collect_stats() after releasing dshash locks.
+ */
+typedef struct PgStat_ColumnSnapshotEntry
+{
+	Oid			dboid;
+	Oid			relid;
+	AttrNumber	attnum;
+	PgStat_ColumnStats stats;
+} PgStat_ColumnSnapshotEntry;
+
+/*
+ * Pack/unpack (Oid relid, AttrNumber attnum) losslessly into PostgreSQL 19's
+ * 64-bit PgStat_HashKey.objid.
+ */
+static inline uint64
+pgsc_pack_objid(Oid relid, AttrNumber attnum)
+{
+	return (((uint64) relid) << 16) | ((uint64) (uint16) attnum);
+}
+
+static inline Oid
+pgsc_unpack_relid(uint64 objid)
+{
+	return (Oid) (objid >> 16);
+}
+
+static inline AttrNumber
+pgsc_unpack_attnum(uint64 objid)
+{
+	return (AttrNumber) (uint16) (objid & 0xFFFF);
+}
+
+/* GUCs defined in pg_stat_columns.c */
+extern int	pgsc_max;
+extern int	pgsc_track;
+extern bool pgsc_track_catalogs;
+extern bool pgsc_track_timestamps;
+
+/* Stats subsystem functions in pg_stat_columns_stats.c */
+extern void pgsc_register_stats_kind(void);
+extern void pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
+								  int64 sel_stmts, int64 ins_stmts, int64 upd_stmts,
+								  int64 sel_rows, int64 ins_rows, int64 upd_rows,
+								  TimestampTz now);
+extern void pgsc_drop_column_stat_transactional(Oid dboid, Oid relid, AttrNumber attnum);
+extern void pgsc_reset_stats(Oid dboid, Oid relid, AttrNumber attnum,
+							 bool has_db, bool has_rel, bool has_att);
+extern void pgsc_collect_stats(Oid filter_dboid, bool show_all_dbs,
+							   PgStat_ColumnSnapshotEntry **out_entries,
+							   int *out_count);
+extern uint64 pgsc_get_entry_count(void);
+
+#endif							/* PG_STAT_COLUMNS_H */

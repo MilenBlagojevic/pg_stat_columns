@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PG_CONFIG="${PG_CONFIG:-/opt/homebrew/opt/postgresql@19/bin/pg_config}"
+PG_BIN="$("$PG_CONFIG" --bindir)"
+TEST_ROOT="/tmp/pgsc_test"
+
+cleanup() {
+    if [ -f "$TEST_ROOT/data/postmaster.pid" ]; then
+        "$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" stop -m fast >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
+rm -rf "$TEST_ROOT"
+mkdir -p "$TEST_ROOT/data" "$TEST_ROOT/sock" "$TEST_ROOT/ext/extension"
+cp "$SCRIPT_DIR/pg_stat_columns.control" \
+   "$SCRIPT_DIR/pg_stat_columns--0.9.sql" \
+   "$TEST_ROOT/ext/extension/"
+
+"$PG_BIN/initdb" -D "$TEST_ROOT/data" --no-instructions --auth=trust -U postgres > "$TEST_ROOT/initdb.log" 2>&1
+
+cat <<EOF >> "$TEST_ROOT/data/postgresql.conf"
+listen_addresses = ''
+unix_socket_directories = '$TEST_ROOT/sock'
+dynamic_library_path = '$SCRIPT_DIR:\$libdir'
+extension_control_path = '$TEST_ROOT/ext:\$system'
+shared_preload_libraries = 'pg_stat_columns'
+EOF
+
+"$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" start
+
+"$PG_BIN/psql" -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -f "$SCRIPT_DIR/sql/pg_stat_columns.sql"
+
+# Also verify persistence across a clean restart!
+echo "=== Testing persistence across server restart ==="
+"$PG_BIN/psql" -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+CREATE EXTENSION pg_stat_columns;
+CREATE TABLE persist_test (id int, val text);
+INSERT INTO persist_test (id, val) SELECT g, 'a' FROM generate_series(1, 25) AS g;
+SELECT id, val FROM persist_test WHERE id <= 15;
+UPDATE persist_test SET val = 'b' WHERE id <= 10;
+SELECT pg_stat_force_next_flush();
+SQL
+
+"$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" restart
+
+"$PG_BIN/psql" -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+SELECT relname, attname, select_count, insert_count, update_count, select_rows, insert_rows, update_rows
+FROM pg_stat_columns
+WHERE relname = 'persist_test'
+ORDER BY attnum;
+SQL

@@ -1,0 +1,22 @@
+# Build artifacts
+*.o
+*.so
+*.dylib
+*.dll
+*.a
+*.bc
+*.pc
+
+# PostgreSQL regression test output
+results/
+regression.diffs
+regression.out
+tmp_check/
+tmp_check_iso/
+log/
+output_iso/
+
+# macOS / editor files
+.DS_Store
+*.swp
+*~
