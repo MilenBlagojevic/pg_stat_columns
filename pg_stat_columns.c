@@ -52,6 +52,7 @@ int			pgsc_max = 10000;
 int			pgsc_track = PGSC_TRACK_TOP;
 bool		pgsc_track_catalogs = false;
 bool		pgsc_track_timestamps = true;
+bool		pgsc_track_defaults = true;
 
 static const struct config_enum_entry track_options[] = {
 	{"none", PGSC_TRACK_NONE, false},
@@ -145,6 +146,10 @@ static void pgsc_record_whole_row(const RTEPermissionInfo *perminfo,
 								  int64 sel_stmts, int64 ins_stmts, int64 upd_stmts,
 								  int64 sel_rows, int64 ins_rows, int64 upd_rows,
 								  TimestampTz now);
+static void pgsc_record_insert_defaults(const RTEPermissionInfo *perminfo,
+										Relation open_rel,
+										int64 ins_stmts, int64 ins_rows,
+										TimestampTz now);
 static void pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
 								 Relation open_rel,
 								 bool count_stmts,
@@ -242,6 +247,17 @@ _PG_init(void)
 							 "Record last_select, last_insert, and last_update timestamps.",
 							 NULL,
 							 &pgsc_track_timestamps,
+							 true,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable("pg_stat_columns.track_defaults",
+							 "Track columns populated via DEFAULT, IDENTITY, or GENERATED STORED on INSERT.",
+							 NULL,
+							 &pgsc_track_defaults,
 							 true,
 							 PGC_SUSET,
 							 0,
@@ -569,6 +585,61 @@ pgsc_record_whole_row(const RTEPermissionInfo *perminfo,
 }
 
 /*
+ * Record columns populated automatically on INSERT via DEFAULT (including
+ * serial/bigserial), IDENTITY, or GENERATED ... STORED that were not
+ * explicitly listed in perminfo->insertedCols.
+ */
+static void
+pgsc_record_insert_defaults(const RTEPermissionInfo *perminfo,
+							Relation open_rel,
+							int64 ins_stmts, int64 ins_rows,
+							TimestampTz now)
+{
+	Relation	rel = open_rel;
+	bool		opened_here = false;
+	TupleDesc	tupdesc;
+
+	if (ins_stmts <= 0 && ins_rows <= 0)
+		return;
+
+	if (rel == NULL)
+	{
+		rel = try_relation_open(perminfo->relid, AccessShareLock);
+		if (rel == NULL)
+			return;
+		opened_here = true;
+	}
+
+	tupdesc = RelationGetDescr(rel);
+
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+		if (attr->attisdropped)
+			continue;
+
+		/* Virtual generated columns are computed on read, not stored on INSERT */
+		if (attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			continue;
+
+		if (!attr->atthasdef && attr->attidentity == '\0')
+			continue;
+
+		/* Skip if already counted explicitly in insertedCols */
+		if (bms_is_member(attr->attnum - FirstLowInvalidHeapAttributeNumber,
+						  perminfo->insertedCols))
+			continue;
+
+		pgsc_record_column_op(MyDatabaseId, perminfo->relid, attr->attnum,
+							  0, ins_stmts, 0, 0, ins_rows, 0, now);
+	}
+
+	if (opened_here)
+		relation_close(rel, AccessShareLock);
+}
+
+/*
  * Record statement counts, row counts, and timestamps in a single pass for
  * one RTEPermissionInfo. Uses zero-allocation fast paths when only a single
  * operation bitmap is non-empty (pure SELECT, pure INSERT, or pure UPDATE).
@@ -583,11 +654,21 @@ pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
 	bool		has_sel = !bms_is_empty(perminfo->selectedCols);
 	bool		has_ins = !bms_is_empty(perminfo->insertedCols);
 	bool		has_upd = !bms_is_empty(perminfo->updatedCols);
+	bool		need_defaults = (pgsc_track_defaults &&
+								 (perminfo->requiredPerms & ACL_INSERT) != 0);
 	int64		stmt_inc = count_stmts ? 1 : 0;
 	int			col = -1;
 
+	/* Fast path 0: INSERT ... DEFAULT VALUES (all bitmaps empty) */
+	if (!has_sel && !has_ins && !has_upd)
+	{
+		if (need_defaults)
+			pgsc_record_insert_defaults(perminfo, open_rel, stmt_inc, ins_rows, now);
+		return;
+	}
+
 	/* Fast path 1: pure SELECT (no bms_union allocation) */
-	if (has_sel && !has_ins && !has_upd)
+	if (has_sel && !has_ins && !has_upd && !need_defaults)
 	{
 		bool		whole_row = false;
 
@@ -633,11 +714,13 @@ pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
 		if (whole_row)
 			pgsc_record_whole_row(perminfo, open_rel,
 								  0, stmt_inc, 0, 0, ins_rows, 0, now);
+		else if (need_defaults)
+			pgsc_record_insert_defaults(perminfo, open_rel, stmt_inc, ins_rows, now);
 		return;
 	}
 
 	/* Fast path 3: pure UPDATE without reads (no bms_union allocation) */
-	if (has_upd && !has_sel && !has_ins)
+	if (has_upd && !has_sel && !has_ins && !need_defaults)
 	{
 		bool		whole_row = false;
 
@@ -704,6 +787,9 @@ pgsc_record_perminfo(const RTEPermissionInfo *perminfo,
 								  wr_upd ? upd_rows : 0,
 								  now);
 
+		if (need_defaults && !wr_ins)
+			pgsc_record_insert_defaults(perminfo, open_rel, stmt_inc, ins_rows, now);
+
 		bms_free(all_cols);
 	}
 }
@@ -719,9 +805,9 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 				 uint64 count)
 {
 	int			my_nest_level = nesting_level;
-	bool		track_this = pgsc_enabled(my_nest_level);
-	bool		first_run = (queryDesc != NULL && !queryDesc->already_executed);
-	bool		need_snapshot = false;
+	volatile bool track_this = pgsc_enabled(my_nest_level);
+	volatile bool first_run = (queryDesc != NULL && !queryDesc->already_executed);
+	volatile bool need_snapshot = false;
 	PgscRunFrame frame;
 
 	frame.prev = active_run_frame;
@@ -775,7 +861,8 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 
 			if (bms_is_empty(perminfo->selectedCols) &&
 				bms_is_empty(perminfo->insertedCols) &&
-				bms_is_empty(perminfo->updatedCols))
+				bms_is_empty(perminfo->updatedCols) &&
+				!(pgsc_track_defaults && (perminfo->requiredPerms & ACL_INSERT)))
 				continue;
 
 			open_rel = (estate->es_relations != NULL &&
@@ -896,7 +983,8 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 						sel_rows = (cmd == CMD_SELECT &&
 									!bms_is_empty(perminfo->selectedCols)) ? es_rows : 0;
 						ins_rows = (cmd == CMD_INSERT &&
-									!bms_is_empty(perminfo->insertedCols) &&
+									(!bms_is_empty(perminfo->insertedCols) ||
+									 (pgsc_track_defaults && (perminfo->requiredPerms & ACL_INSERT))) &&
 									bms_is_empty(perminfo->updatedCols)) ? es_rows : 0;
 						upd_rows = (cmd == CMD_UPDATE &&
 									!bms_is_empty(perminfo->updatedCols)) ? es_rows : 0;

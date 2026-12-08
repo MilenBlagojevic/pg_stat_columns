@@ -120,6 +120,7 @@ extern int	pgsc_max;
 extern int	pgsc_track;
 extern bool pgsc_track_catalogs;
 extern bool pgsc_track_timestamps;
+extern bool pgsc_track_defaults;
 
 /* Stats subsystem functions in pg_stat_columns_stats.c */
 extern void pgsc_register_stats_kind(void);

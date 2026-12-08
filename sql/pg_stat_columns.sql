@@ -128,7 +128,55 @@ ORDER BY attnum;
 
 DROP TABLE part_test;
 
--- 10. Confirm pg_stat_columns NEVER tracked itself or any view
+-- 10. bigserial / IDENTITY / DEFAULT / GENERATED STORED vs VIRTUAL + track_defaults GUC
+CREATE TABLE serial_test (
+    id bigserial PRIMARY KEY,
+    ident_col int GENERATED ALWAYS AS IDENTITY,
+    name text,
+    created_at timestamptz DEFAULT now(),
+    name_upper text GENERATED ALWAYS AS (upper(name)) STORED,
+    name_lower text GENERATED ALWAYS AS (lower(name)) VIRTUAL,
+    opt_null text
+);
+
+-- Default track_defaults = on: id, ident_col, name, created_at, name_upper tracked;
+-- name_lower (VIRTUAL) and opt_null (no default) NOT tracked
+INSERT INTO serial_test (name) VALUES ('milen');
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'serial_test'
+ORDER BY attnum;
+
+-- INSERT ... DEFAULT VALUES increments all defaulted/identity/stored cols
+INSERT INTO serial_test DEFAULT VALUES;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'serial_test'
+ORDER BY attnum;
+
+-- Explicit id must NOT be double-counted
+INSERT INTO serial_test (id, name) VALUES (100, 'explicit');
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'serial_test'
+ORDER BY attnum;
+
+-- With track_defaults = off, only explicitly named column (name) increments
+SET pg_stat_columns.track_defaults = off;
+INSERT INTO serial_test (name) VALUES ('no_defaults');
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'serial_test'
+ORDER BY attnum;
+RESET pg_stat_columns.track_defaults;
+
+DROP TABLE serial_test;
+
+-- 11. Confirm pg_stat_columns NEVER tracked itself or any view
 SELECT DISTINCT relname FROM pg_stat_columns ORDER BY relname;
 
 DROP TABLE col_test;

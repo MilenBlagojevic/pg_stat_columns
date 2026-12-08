@@ -40,6 +40,22 @@ CREATE EXTENSION pg_stat_columns;
   CLIENTS=8 ./bench.sh       # select-only, 30-col wide SELECT *, TPC-B read/write
   CLIENTS=8 ./bench_join.sh  # 2x30-col JOIN (60 cols/query)
   ```
+* **Linux VM (macOS via Lima + Rocky Linux 9 + PGDG PG 19):**
+  ```bash
+  brew install lima
+  limactl start --name=rocky9-pg19 lima/rocky9-pg19.yaml
+  limactl shell rocky9-pg19
+
+  # Inside the VM: sync your latest macOS edits, compile, and run tests
+  rsync -a --delete --exclude '*.o' --exclude '*.dylib' --exclude '*.so' --exclude '.git' \
+    /Users/milen/pg_stat_columns/ ~/pg_stat_columns/
+  cd ~/pg_stat_columns && make clean all && ./run_tests.sh
+
+  # Optionally install into the VM's system PostgreSQL 19
+  sudo make PG_CONFIG=/usr/pgsql-19/bin/pg_config install
+  sudo /usr/pgsql-19/bin/postgresql-19-setup initdb
+  sudo systemctl enable --now postgresql-19
+  ```
 
 ## Benchmarks (8 Clients)
 
@@ -115,6 +131,7 @@ ORDER BY update_rows, c.relname, a.attnum;
 | `pg_stat_columns.max` | `10000` | Maximum number of tracked column entries in shared memory (`100`–`1000000`). |
 | `pg_stat_columns.track_catalogs` | `off` | Include system catalog tables (`relid < FirstNormalObjectId`). |
 | `pg_stat_columns.track_timestamps` | `on` | Track `last_select`, `last_insert`, and `last_update` timestamps. |
+| `pg_stat_columns.track_defaults` | `on` | On `INSERT`, also credit columns populated via `DEFAULT` (including `serial`/`bigserial`), `IDENTITY`, or `GENERATED ... STORED` (excludes `VIRTUAL` generated columns). |
 
 ## Notes & Limitations
 

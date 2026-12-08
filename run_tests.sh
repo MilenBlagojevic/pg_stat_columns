@@ -2,7 +2,17 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PG_CONFIG="${PG_CONFIG:-/opt/homebrew/opt/postgresql@19/bin/pg_config}"
+if [ -z "${PG_CONFIG:-}" ]; then
+    if [ -x /usr/pgsql-19/bin/pg_config ]; then
+        PG_CONFIG=/usr/pgsql-19/bin/pg_config
+    elif [ -x /usr/lib/postgresql/19/bin/pg_config ]; then
+        PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
+    elif [ -x /opt/homebrew/opt/postgresql@19/bin/pg_config ]; then
+        PG_CONFIG=/opt/homebrew/opt/postgresql@19/bin/pg_config
+    else
+        PG_CONFIG=pg_config
+    fi
+fi
 PG_BIN="$("$PG_CONFIG" --bindir)"
 TEST_ROOT="/tmp/pgsc_test"
 
@@ -31,12 +41,12 @@ EOF
 
 "$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" start
 
-"$PG_BIN/psql" -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
     -f "$SCRIPT_DIR/sql/pg_stat_columns.sql"
 
 # Also verify persistence across a clean restart!
 echo "=== Testing persistence across server restart ==="
-"$PG_BIN/psql" -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE EXTENSION pg_stat_columns;
 CREATE TABLE persist_test (id int, val text);
 INSERT INTO persist_test (id, val) SELECT g, 'a' FROM generate_series(1, 25) AS g;
@@ -47,7 +57,7 @@ SQL
 
 "$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" restart
 
-"$PG_BIN/psql" -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 SELECT relname, attname, select_count, insert_count, update_count, select_rows, insert_rows, update_rows
 FROM pg_stat_columns
 WHERE relname = 'persist_test'

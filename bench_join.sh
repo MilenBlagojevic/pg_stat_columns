@@ -2,7 +2,17 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PG_CONFIG="${PG_CONFIG:-/opt/homebrew/opt/postgresql@19/bin/pg_config}"
+if [ -z "${PG_CONFIG:-}" ]; then
+    if [ -x /usr/pgsql-19/bin/pg_config ]; then
+        PG_CONFIG=/usr/pgsql-19/bin/pg_config
+    elif [ -x /usr/lib/postgresql/19/bin/pg_config ]; then
+        PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
+    elif [ -x /opt/homebrew/opt/postgresql@19/bin/pg_config ]; then
+        PG_CONFIG=/opt/homebrew/opt/postgresql@19/bin/pg_config
+    else
+        PG_CONFIG=pg_config
+    fi
+fi
 PG_BIN="$("$PG_CONFIG" --bindir)"
 BENCH_ROOT="/tmp/pgsc_bench"
 DURATION="${DURATION:-5}"
