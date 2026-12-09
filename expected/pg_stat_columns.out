@@ -856,7 +856,150 @@ WHERE relname = 'cte_tbl' AND attname = 'v';
 
 DROP TABLE cte_tbl;
 -- =========================================================================
--- 14. Transactional DROP COLUMN (ROLLBACK vs COMMIT) & DROP TABLE
+-- 14. COPY FROM and COPY TO (explicit columns, all columns, defaults, query)
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE copy_test (
+    id bigserial PRIMARY KEY,
+    name text,
+    tag text,
+    name_upper text GENERATED ALWAYS AS (upper(name)) STORED,
+    name_lower text GENERATED ALWAYS AS (lower(name)) VIRTUAL,
+    unused_col text
+);
+-- COPY FROM with explicit column list (3 rows): credits name + bigserial id + name_upper
+COPY copy_test (name) FROM STDIN;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+  relname  |  attname   | select_count | select_rows | insert_count | insert_rows 
+-----------+------------+--------------+-------------+--------------+-------------
+ copy_test | id         |            0 |           0 |            1 |           3
+ copy_test | name       |            0 |           0 |            1 |           3
+ copy_test | name_upper |            0 |           0 |            1 |           3
+(3 rows)
+
+-- COPY FROM without column list (2 rows): credits all non-generated cols + STORED generated
+COPY copy_test FROM STDIN;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+  relname  |  attname   | select_count | select_rows | insert_count | insert_rows 
+-----------+------------+--------------+-------------+--------------+-------------
+ copy_test | id         |            0 |           0 |            2 |           5
+ copy_test | name       |            0 |           0 |            2 |           5
+ copy_test | tag        |            0 |           0 |            1 |           2
+ copy_test | name_upper |            0 |           0 |            2 |           5
+ copy_test | unused_col |            0 |           0 |            1 |           2
+(5 rows)
+
+-- COPY TO with explicit column list (5 rows)
+COPY copy_test (id, name) TO STDOUT;
+1	alice
+2	bob
+3	carol
+10	dave
+11	eve
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+  relname  |  attname   | select_count | select_rows | insert_count | insert_rows 
+-----------+------------+--------------+-------------+--------------+-------------
+ copy_test | id         |            1 |           5 |            2 |           5
+ copy_test | name       |            1 |           5 |            2 |           5
+ copy_test | tag        |            0 |           0 |            1 |           2
+ copy_test | name_upper |            0 |           0 |            2 |           5
+ copy_test | unused_col |            0 |           0 |            1 |           2
+(5 rows)
+
+-- COPY TO without column list (5 rows): skips generated columns
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+COPY copy_test TO STDOUT;
+1	alice	\N	\N
+2	bob	\N	\N
+3	carol	\N	\N
+10	dave	t1	u1
+11	eve	t2	u2
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+  relname  |  attname   | select_count | select_rows 
+-----------+------------+--------------+-------------
+ copy_test | id         |            1 |           5
+ copy_test | name       |            1 |           5
+ copy_test | tag        |            1 |           5
+ copy_test | unused_col |            1 |           5
+(4 rows)
+
+-- COPY (SELECT ...) TO STDOUT: tracked via ExecutorRun_hook under track = 'top'
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+COPY (SELECT id, tag FROM copy_test WHERE id <= 10 ORDER BY id) TO STDOUT;
+1	\N
+2	\N
+3	\N
+10	t1
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+  relname  | attname | select_count | select_rows 
+-----------+---------+--------------+-------------
+ copy_test | id      |            1 |           5
+ copy_test | tag     |            1 |           5
+(2 rows)
+
+DROP TABLE copy_test;
+-- =========================================================================
+-- 15. Transactional DROP COLUMN (ROLLBACK vs COMMIT) & DROP TABLE
 -- =========================================================================
 SELECT pg_stat_columns_reset();
  pg_stat_columns_reset 

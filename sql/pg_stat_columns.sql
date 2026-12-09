@@ -441,7 +441,71 @@ WHERE relname = 'cte_tbl' AND attname = 'v';
 DROP TABLE cte_tbl;
 
 -- =========================================================================
--- 14. Transactional DROP COLUMN (ROLLBACK vs COMMIT) & DROP TABLE
+-- 14. COPY FROM and COPY TO (explicit columns, all columns, defaults, query)
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+CREATE TABLE copy_test (
+    id bigserial PRIMARY KEY,
+    name text,
+    tag text,
+    name_upper text GENERATED ALWAYS AS (upper(name)) STORED,
+    name_lower text GENERATED ALWAYS AS (lower(name)) VIRTUAL,
+    unused_col text
+);
+
+-- COPY FROM with explicit column list (3 rows): credits name + bigserial id + name_upper
+COPY copy_test (name) FROM STDIN;
+alice
+bob
+carol
+\.
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+
+-- COPY FROM without column list (2 rows): credits all non-generated cols + STORED generated
+COPY copy_test FROM STDIN;
+10	dave	t1	u1
+11	eve	t2	u2
+\.
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+
+-- COPY TO with explicit column list (5 rows)
+COPY copy_test (id, name) TO STDOUT;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+
+-- COPY TO without column list (5 rows): skips generated columns
+SELECT pg_stat_columns_reset();
+COPY copy_test TO STDOUT;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+
+-- COPY (SELECT ...) TO STDOUT: tracked via ExecutorRun_hook under track = 'top'
+SELECT pg_stat_columns_reset();
+COPY (SELECT id, tag FROM copy_test WHERE id <= 10 ORDER BY id) TO STDOUT;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'copy_test'
+ORDER BY attnum;
+
+DROP TABLE copy_test;
+
+-- =========================================================================
+-- 15. Transactional DROP COLUMN (ROLLBACK vs COMMIT) & DROP TABLE
 -- =========================================================================
 SELECT pg_stat_columns_reset();
 UPDATE col_test SET a = 'drop_check' WHERE id = 1;

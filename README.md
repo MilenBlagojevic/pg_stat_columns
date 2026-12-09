@@ -1,6 +1,6 @@
 # pg_stat_columns (0.9)
 
-A PostgreSQL 19+ C extension that tracks per-column `SELECT`, `INSERT`, and `UPDATE` statement counts, row counts (`select_rows`, `insert_rows`, `update_rows`), and last-seen timestamps for user tables using PostgreSQL's **Custom Cumulative Statistics API** (`pgstat_register_kind`), modeled on `pganalyze/pg_stat_plans`.
+A PostgreSQL 19+ C extension that tracks per-column `SELECT`, `INSERT`, and `UPDATE` statement counts, row counts (`select_rows`, `insert_rows`, `update_rows`), and last-seen timestamps for user tables using PostgreSQL's **Custom Cumulative Statistics API** (`pgstat_register_kind`), inspired by `pganalyze/pg_stat_plans` and `pg_stat_statements`.
 
 ## How It Works
 
@@ -8,7 +8,7 @@ A PostgreSQL 19+ C extension that tracks per-column `SELECT`, `INSERT`, and `UPD
 * **Collision-free 64-bit key:** Packs `(Oid relid, AttrNumber attnum)` directly into PostgreSQL 19's `uint64 PgStat_HashKey.objid` alongside `MyDatabaseId`.
 * **Accurate executor instrumentation:**
   * `ExecutorRun_hook` reads `rte->relkind` and already-open `estate->es_relations[]`, snapshots live per-table + index + leaf-partition (`PlannedStmt->appendRelations`) counters via `pgstat_fetch_pending_entry()`, merges multiple aliases of the same table (self-joins) into one slot, and records statement counts, row counts, and statement-start timestamps in one pass.
-  * `ExecutorFinish_hook` and `ProcessUtility_hook` maintain `nesting_level` so statements inside `CALL`, `DO` blocks, and `AFTER` triggers are properly treated as nested under `track = 'top'`, while also capturing rows produced by unconsumed data-modifying CTEs (`ExecPostprocessPlan`).
+  * `ExecutorFinish_hook` and `ProcessUtility_hook` maintain `nesting_level` so statements inside `CALL`, `DO` blocks, and `AFTER` triggers are properly treated as nested under `track = 'top'`, while capturing rows produced by unconsumed data-modifying CTEs (`ExecPostprocessPlan`) and tracking relation-targeted `COPY FROM` / `COPY TO` statements (leaving `COPY (SELECT ...) TO` at the caller's nesting level for `ExecutorRun_hook`).
   * Parallel workers record their own row deltas without inflating statement counts or timestamps.
 * **User tables only:** Tracks ordinary tables (`'r'`) and partitioned tables (`'p'`); excludes views (including `pg_stat_columns` itself), sequences, indexes, TOAST, and system catalogs (unless `pg_stat_columns.track_catalogs = on`). Queries through user views credit the underlying user table's columns directly.
 * **Transactional cleanup:** Hooks `object_access_hook` (`OAT_DROP`) and calls `pgstat_drop_transactional()` so `ALTER TABLE ... DROP COLUMN` and `DROP TABLE` clean up stats on commit (and preserve them on rollback).
@@ -137,13 +137,13 @@ ORDER BY update_rows, c.relname, a.attnum;
 | `pg_stat_columns.max` | `sighup` | `10000` | Soft cluster-wide limit on tracked column entries in shared memory (`100`–`1000000`). |
 | `pg_stat_columns.track_catalogs` | `superuser` | `off` | Include system catalog tables (`relid < FirstNormalObjectId`). |
 | `pg_stat_columns.track_timestamps` | `superuser` | `on` | Track `last_select`, `last_insert`, and `last_update` timestamps (uses `GetCurrentStatementStartTimestamp()`). |
-| `pg_stat_columns.track_defaults` | `superuser` | `on` | On `INSERT`, also credit columns populated via `DEFAULT` (including `serial`/`bigserial`), `IDENTITY`, or `GENERATED ... STORED` (excludes `VIRTUAL` generated columns). |
+| `pg_stat_columns.track_defaults` | `superuser` | `on` | On `INSERT` and `COPY FROM`, also credit columns populated via `DEFAULT` (including `serial`/`bigserial`), `IDENTITY`, or `GENERATED ... STORED` (excludes `VIRTUAL` generated columns). |
 
 ## Notes & Limitations
 
 * **Custom Stats Kind ID:** Uses `PGSTAT_KIND_EXPERIMENTAL` (`24`) by default. Before deploying alongside other experimental custom-stats extensions or publishing a `1.0` release, reserve a dedicated ID in `[25, 32]` on the [PostgreSQL CustomCumulativeStats wiki](https://wiki.postgresql.org/wiki/CustomCumulativeStats) and update `PGSTAT_KIND_COLUMNS` in `pg_stat_columns.h`.
 * **`select_rows` semantics:** Counts tuples scanned/fetched from the table and its indexes (`seq_tup_read + idx_tup_fetch`, plus index `tuples_returned` for Index-Only Scans). For example, a Sequential Scan over a 1,000-row table with `WHERE b > 990` records `select_rows = 1000` (all 1,000 visible tuples evaluated), whereas an Index Scan matching 10 rows records `select_rows = 10`.
-* **Not tracked:** Materialized views (`'m'`), foreign tables (`'f'`), `COPY FROM` (utility statement), and logical replication apply workers (which do not run through `ExecutorRun`). `INSERT` row counts for partitioned targets rely on `es_processed` (which does not separate `INSERT` vs `UPDATE` rows for `ON CONFLICT DO UPDATE` / `MERGE` on partitioned tables without child `appendRelations`).
+* **Not tracked:** Materialized views (`'m'`), foreign tables (`'f'`), and logical replication apply workers (which do not run through `ExecutorRun`). `INSERT` row counts for partitioned targets rely on `es_processed` (which does not separate `INSERT` vs `UPDATE` rows for `ON CONFLICT DO UPDATE` / `MERGE` on partitioned tables without child `appendRelations`).
 * **Pending flush delay:** Like built-in `pg_stat_user_tables`, counters accumulate locally per backend and flush at transaction end; call `SELECT pg_stat_force_next_flush();` if you want immediate visibility in interactive testing.
 
 ## License

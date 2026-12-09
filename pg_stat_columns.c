@@ -13,7 +13,9 @@
  *   - ExecutorFinish_hook: increments nesting_level for AFTER triggers and
  *     captures any rows produced by unconsumed data-modifying CTEs.
  *   - ProcessUtility_hook: increments nesting_level so statements inside
- *     CALL / DO blocks are treated as nested under track = 'top'.
+ *     CALL / DO blocks are treated as nested under track = 'top', and tracks
+ *     relation-targeted COPY FROM / COPY TO statements (while leaving
+ *     COPY (SELECT ...) TO at the caller's nesting level for ExecutorRun_hook).
  *   - Parallel workers: record their own row deltas without inflating
  *     statement counts or timestamps.
  *   - object_access_hook: transactionally drops stats on DROP COLUMN / DROP TABLE.
@@ -198,6 +200,7 @@ static void pgsc_record_slot(const PgscLogicalSlot *slot,
 							 bool count_stmts,
 							 int64 sel_rows, int64 ins_rows, int64 upd_rows,
 							 TimestampTz now);
+static void pgsc_record_copy(const CopyStmt *cstmt, uint64 nprocessed);
 
 /* SQL-callable functions */
 PG_FUNCTION_INFO_V1(pg_stat_columns);
@@ -1292,8 +1295,145 @@ pgsc_ExecutorFinish(QueryDesc *queryDesc)
 }
 
 /*
+ * Record per-column SELECT (COPY TO) or INSERT (COPY FROM) stats for a
+ * relation-targeted CopyStmt after standard_ProcessUtility() succeeds.
+ *
+ * COPY (SELECT ...) TO has cstmt->relation == NULL and is tracked via
+ * ExecutorRun_hook instead.
+ */
+static void
+pgsc_record_copy(const CopyStmt *cstmt, uint64 nprocessed)
+{
+	Oid			relid;
+	Relation	rel;
+	TupleDesc	tupdesc;
+	int64		rows = (int64) nprocessed;
+	TimestampTz now;
+
+	if (cstmt == NULL || cstmt->relation == NULL || !OidIsValid(MyDatabaseId))
+		return;
+
+	rel = relation_openrv_extended(cstmt->relation, AccessShareLock, true);
+	if (rel == NULL)
+		return;
+
+	relid = RelationGetRelid(rel);
+
+	if (!pgsc_is_trackable_relkind(relid, rel->rd_rel->relkind))
+	{
+		relation_close(rel, AccessShareLock);
+		return;
+	}
+
+	tupdesc = RelationGetDescr(rel);
+	now = pgsc_track_timestamps ? GetCurrentStatementStartTimestamp() : 0;
+
+	if (cstmt->attlist != NIL)
+	{
+		Bitmapset  *explicit_cols = NULL;
+		ListCell   *lc;
+
+		foreach(lc, cstmt->attlist)
+		{
+			const char *colname = strVal(lfirst(lc));
+
+			for (int i = 0; i < tupdesc->natts; i++)
+			{
+				Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+				if (attr->attisdropped)
+					continue;
+
+				if (strcmp(NameStr(attr->attname), colname) == 0)
+				{
+					int			bit = attr->attnum - FirstLowInvalidHeapAttributeNumber;
+
+					if (!bms_is_member(bit, explicit_cols))
+					{
+						explicit_cols = bms_add_member(explicit_cols, bit);
+
+						if (cstmt->is_from)
+							pgsc_record_column_op(MyDatabaseId, relid, attr->attnum,
+												  0, 1, 0, 0, rows, 0, now);
+						else
+							pgsc_record_column_op(MyDatabaseId, relid, attr->attnum,
+												  1, 0, 0, rows, 0, 0, now);
+					}
+					break;
+				}
+			}
+		}
+
+		/* Credit DEFAULT / IDENTITY / GENERATED STORED columns on COPY FROM */
+		if (cstmt->is_from && pgsc_track_defaults)
+		{
+			for (int i = 0; i < tupdesc->natts; i++)
+			{
+				Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+				int			bit;
+
+				if (attr->attisdropped)
+					continue;
+				if (attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+					continue;
+				if (!attr->atthasdef && attr->attidentity == '\0')
+					continue;
+
+				bit = attr->attnum - FirstLowInvalidHeapAttributeNumber;
+				if (bms_is_member(bit, explicit_cols))
+					continue;
+
+				pgsc_record_column_op(MyDatabaseId, relid, attr->attnum,
+									  0, 1, 0, 0, rows, 0, now);
+			}
+		}
+
+		bms_free(explicit_cols);
+	}
+	else
+	{
+		/*
+		 * No explicit column list: COPY FROM/TO operates on all non-generated
+		 * user columns; on COPY FROM with track_defaults = on, also credit
+		 * GENERATED ... STORED columns populated automatically.
+		 */
+		for (int i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+			if (attr->attisdropped)
+				continue;
+
+			if (cstmt->is_from)
+			{
+				if (attr->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+					continue;
+				if (attr->attgenerated == ATTRIBUTE_GENERATED_STORED &&
+					!pgsc_track_defaults)
+					continue;
+
+				pgsc_record_column_op(MyDatabaseId, relid, attr->attnum,
+									  0, 1, 0, 0, rows, 0, now);
+			}
+			else
+			{
+				/* COPY table TO skips generated columns unless named in attlist */
+				if (attr->attgenerated != '\0')
+					continue;
+
+				pgsc_record_column_op(MyDatabaseId, relid, attr->attnum,
+									  1, 0, 0, rows, 0, 0, now);
+			}
+		}
+	}
+
+	relation_close(rel, AccessShareLock);
+}
+
+/*
  * ProcessUtility hook: increment nesting_level so statements inside CALL
- * procedures and DO blocks are treated as nested under track = 'top'.
+ * procedures and DO blocks are treated as nested under track = 'top', and
+ * track relation-targeted COPY FROM / COPY TO statements.
  */
 static void
 pgsc_ProcessUtility(PlannedStmt *pstmt,
@@ -1305,7 +1445,31 @@ pgsc_ProcessUtility(PlannedStmt *pstmt,
 					DestReceiver *dest,
 					QueryCompletion *qc)
 {
-	nesting_level++;
+	int			my_nest_level = nesting_level;
+	volatile bool track_this = pgsc_enabled(my_nest_level);
+	volatile bool is_copy_rel = false;
+	volatile bool bump_nesting = true;
+	const CopyStmt *volatile cstmt = NULL;
+
+	if (pstmt != NULL && pstmt->utilityStmt != NULL &&
+		IsA(pstmt->utilityStmt, CopyStmt))
+	{
+		cstmt = (const CopyStmt *) pstmt->utilityStmt;
+		if (cstmt->relation != NULL)
+			is_copy_rel = true;
+		else
+		{
+			/*
+			 * COPY (SELECT ...) TO runs its query via ExecutorRun_hook; keep
+			 * nesting_level unchanged so a top-level COPY (query) is tracked
+			 * under pg_stat_columns.track = 'top'.
+			 */
+			bump_nesting = false;
+		}
+	}
+
+	if (bump_nesting)
+		nesting_level++;
 	PG_TRY();
 	{
 		if (prev_ProcessUtility)
@@ -1314,10 +1478,14 @@ pgsc_ProcessUtility(PlannedStmt *pstmt,
 		else
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree,
 									context, params, queryEnv, dest, qc);
+
+		if (is_copy_rel && track_this && !IsParallelWorker())
+			pgsc_record_copy(cstmt, (qc != NULL) ? qc->nprocessed : 0);
 	}
 	PG_FINALLY();
 	{
-		nesting_level--;
+		if (bump_nesting)
+			nesting_level--;
 	}
 	PG_END_TRY();
 }
