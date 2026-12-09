@@ -1,0 +1,921 @@
+-- Regression tests for pg_stat_columns 0.9 (PostgreSQL 19+)
+CREATE EXTENSION pg_stat_columns;
+-- Clean slate and verify pg_stat_columns_info()
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SELECT entry_count, max_entries, skipped, stats_reset IS NOT NULL AS has_reset_ts, stats_kind
+FROM pg_stat_columns_info();
+ entry_count | max_entries | skipped | has_reset_ts | stats_kind 
+-------------+-------------+---------+--------------+------------
+           0 |       10000 |       0 | t            |         24
+(1 row)
+
+-- Querying pg_stat_columns itself must NOT create stats entries for the view
+SELECT count(*) FROM pg_stat_columns;
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname FROM pg_stat_columns WHERE relname LIKE 'pg_stat_columns%';
+ relname 
+---------
+(0 rows)
+
+SELECT entry_count FROM pg_stat_columns_info();
+ entry_count 
+-------------
+           0
+(1 row)
+
+-- =========================================================================
+-- 1. Regular INSERT and number of rows (single-row + multi-row batch)
+-- =========================================================================
+CREATE TABLE col_test (
+    id int PRIMARY KEY,
+    a text,
+    b int,
+    unused_col text
+);
+INSERT INTO col_test (id, a, b) VALUES (1, 'first', 10);
+INSERT INTO col_test (id, a, b)
+SELECT g, 'val ' || g, g
+FROM generate_series(2, 1000) AS g;
+ANALYZE col_test;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, insert_count, update_count,
+       select_rows, insert_rows, update_rows,
+       last_insert IS NOT NULL AS has_ins_ts
+FROM pg_stat_columns
+WHERE relname = 'col_test'
+ORDER BY attnum;
+ relname  | attname | select_count | insert_count | update_count | select_rows | insert_rows | update_rows | has_ins_ts 
+----------+---------+--------------+--------------+--------------+-------------+-------------+-------------+------------
+ col_test | id      |            0 |            2 |            0 |           0 |        1000 |           0 | t
+ col_test | a       |            0 |            2 |            0 |           0 |        1000 |           0 | t
+ col_test | b       |            0 |            2 |            0 |           0 |        1000 |           0 | t
+(3 rows)
+
+-- =========================================================================
+-- 2. INSERT INTO with generated columns (STORED vs VIRTUAL), bigserial,
+--    IDENTITY, DEFAULT, and track_defaults toggle
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE gen_test (
+    id bigserial PRIMARY KEY,
+    ident_col int GENERATED ALWAYS AS IDENTITY,
+    name text,
+    created_at timestamptz DEFAULT now(),
+    name_upper text GENERATED ALWAYS AS (upper(name)) STORED,
+    name_lower text GENERATED ALWAYS AS (lower(name)) VIRTUAL,
+    opt_null text
+);
+-- Single-row + multi-row INSERT with track_defaults = on (default)
+INSERT INTO gen_test (name) VALUES ('milen');
+INSERT INTO gen_test (name) SELECT 'user_' || g FROM generate_series(1, 4) AS g;
+INSERT INTO gen_test DEFAULT VALUES;
+-- Explicit id must NOT be double-counted
+INSERT INTO gen_test (id, name) VALUES (100, 'explicit');
+-- With track_defaults = off, only explicitly named column (name) increments
+SET pg_stat_columns.track_defaults = off;
+INSERT INTO gen_test (name) VALUES ('no_defaults');
+RESET pg_stat_columns.track_defaults;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+-- Expected:
+--   id, ident_col, created_at, name_upper: 4 stmts, 7 rows (1 + 4 + 1 + 1)
+--   name: 4 stmts, 7 rows (1 + 4 + 1 + 1; DEFAULT VALUES did not name name)
+--   name_lower (VIRTUAL) and opt_null (no default): not present
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'gen_test'
+ORDER BY attnum;
+ relname  |  attname   | insert_count | insert_rows 
+----------+------------+--------------+-------------
+ gen_test | id         |            4 |           7
+ gen_test | ident_col  |            4 |           7
+ gen_test | name       |            4 |           7
+ gen_test | created_at |            4 |           7
+ gen_test | name_upper |            4 |           7
+(5 rows)
+
+DROP TABLE gen_test;
+-- =========================================================================
+-- 3. Regular SELECT (Seq Scan, Index Scan, Index-Only Scan, count(*))
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+-- count(*) references no columns -> nothing recorded
+SELECT count(*) FROM col_test;
+ count 
+-------
+  1000
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test'
+ORDER BY attnum;
+ relname | attname | select_count | select_rows 
+---------+---------+--------------+-------------
+(0 rows)
+
+-- Seq Scan aggregate on column a
+SELECT count(a) FROM col_test;
+ count 
+-------
+  1000
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test' AND attname = 'a';
+ relname  | attname | select_count | select_rows 
+----------+---------+--------------+-------------
+ col_test | a       |            1 |        1000
+(1 row)
+
+-- Point Index Scan
+SELECT a FROM col_test WHERE id = 1;
+   a   
+-------
+ first
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test' AND attname IN ('id', 'a')
+ORDER BY attnum;
+ relname  | attname | select_count | select_rows 
+----------+---------+--------------+-------------
+ col_test | id      |            1 |           1
+ col_test | a       |            2 |        1001
+(2 rows)
+
+-- Index-Only Scan (VACUUM updates visibility map)
+VACUUM col_test;
+SELECT id FROM col_test WHERE id <= 25 ORDER BY id LIMIT 3;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test' AND attname = 'id';
+ relname  | attname | select_count | select_rows 
+----------+---------+--------------+-------------
+ col_test | id      |            2 |           4
+(1 row)
+
+-- =========================================================================
+-- 4. SELECT joining 2 tables (INNER JOIN, LEFT JOIN empty table, self-join)
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE j_orders (
+    order_id int PRIMARY KEY,
+    cust_id int NOT NULL,
+    amount int NOT NULL,
+    notes text
+);
+CREATE TABLE j_customers (
+    cust_id int PRIMARY KEY,
+    cust_name text NOT NULL,
+    unused_tag text
+);
+INSERT INTO j_customers (cust_id, cust_name)
+SELECT g, 'cust_' || g FROM generate_series(1, 500) AS g;
+INSERT INTO j_orders (order_id, cust_id, amount)
+SELECT g, ((g - 1) % 500) + 1, g * 10 FROM generate_series(1, 1000) AS g;
+ANALYZE j_customers;
+ANALYZE j_orders;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+-- 2-table INNER JOIN: reads j_orders(cust_id, amount) and j_customers(cust_id, cust_name)
+SELECT sum(o.amount), count(c.cust_name)
+FROM j_orders o
+JOIN j_customers c ON o.cust_id = c.cust_id;
+   sum   | count 
+---------+-------
+ 5005000 |  1000
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname IN ('j_orders', 'j_customers')
+ORDER BY relname, attnum;
+   relname   |  attname  | select_count | select_rows 
+-------------+-----------+--------------+-------------
+ j_customers | cust_id   |            1 |         500
+ j_customers | cust_name |            1 |         500
+ j_orders    | cust_id   |            1 |        1000
+ j_orders    | amount    |            1 |        1000
+(4 rows)
+
+-- 2-table point INNER JOIN via PKs (1 row on each table)
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SELECT o.order_id, o.amount, c.cust_name
+FROM j_orders o
+JOIN j_customers c ON o.cust_id = c.cust_id
+WHERE o.order_id = 5;
+ order_id | amount | cust_name 
+----------+--------+-----------
+        5 |     50 | cust_5
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname IN ('j_orders', 'j_customers')
+ORDER BY relname, attnum;
+   relname   |  attname  | select_count | select_rows 
+-------------+-----------+--------------+-------------
+ j_customers | cust_id   |            1 |           1
+ j_customers | cust_name |            1 |           1
+ j_orders    | order_id  |            1 |           1
+ j_orders    | cust_id   |            1 |           1
+ j_orders    | amount    |            1 |           1
+(5 rows)
+
+DROP TABLE j_orders;
+DROP TABLE j_customers;
+-- Self-join must count statement ONCE and not double-count select_rows
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE emp (id int PRIMARY KEY, mgr int);
+INSERT INTO emp SELECT g, (g % 10) + 1 FROM generate_series(1, 100) AS g;
+ANALYZE emp;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SELECT count(*) FROM emp a JOIN emp b ON a.mgr = b.mgr;
+ count 
+-------
+  1000
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'emp'
+ORDER BY attnum;
+ relname | attname | select_count | select_rows 
+---------+---------+--------------+-------------
+ emp     | mgr     |            1 |         200
+(1 row)
+
+-- LEFT JOIN against empty table must NOT credit rows to empty table
+CREATE TABLE empty_t (id int PRIMARY KEY, x int);
+ANALYZE empty_t;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SELECT count(*) FROM emp LEFT JOIN empty_t ON emp.id = empty_t.id WHERE empty_t.x IS NULL;
+ count 
+-------
+   100
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname IN ('emp', 'empty_t')
+ORDER BY relname, attnum;
+ relname | attname | select_count | select_rows 
+---------+---------+--------------+-------------
+ emp     | id      |            1 |         100
+ empty_t | id      |            1 |           0
+ empty_t | x       |            1 |           0
+(3 rows)
+
+DROP TABLE empty_t;
+DROP TABLE emp;
+-- =========================================================================
+-- 5. Regular UPDATE (bulk, single-row PK, expression read+write, 0-row, EXPLAIN)
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+UPDATE col_test SET a = 'bulk';
+UPDATE col_test SET a = 'point' WHERE id = 1;
+UPDATE col_test SET b = b + 5 WHERE id <= 10;
+UPDATE col_test SET b = 999 WHERE id = -1;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows, update_count, update_rows,
+       last_update IS NOT NULL AS has_upd_ts
+FROM pg_stat_columns
+WHERE relname = 'col_test'
+ORDER BY attnum;
+ relname  | attname | select_count | select_rows | update_count | update_rows | has_upd_ts 
+----------+---------+--------------+-------------+--------------+-------------+------------
+ col_test | id      |            3 |          11 |            0 |           0 | f
+ col_test | a       |            0 |           0 |            2 |        1001 | t
+ col_test | b       |            1 |          10 |            2 |          10 | t
+(3 rows)
+
+-- EXPLAIN (without ANALYZE) must NOT increment counters
+EXPLAIN (COSTS OFF) UPDATE col_test SET a = 'noop' WHERE id = 1;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Update on col_test
+   ->  Index Scan using col_test_pkey on col_test
+         Index Cond: (id = 1)
+(3 rows)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test' AND attname = 'a';
+ relname  | attname | select_count | update_count | update_rows 
+----------+---------+--------------+--------------+-------------
+ col_test | a       |            0 |            2 |        1001
+(1 row)
+
+-- =========================================================================
+-- 6. INSERT ... ON CONFLICT (DO UPDATE and DO NOTHING)
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+-- 2 new inserts + 3 conflict updates
+INSERT INTO col_test (id, a, b)
+VALUES (1, 'c1', 10), (2, 'c2', 20), (3, 'c3', 30), (1001, 'n1', 40), (1002, 'n2', 50)
+ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a;
+-- 1 new insert + 2 skipped conflicts (DO NOTHING)
+INSERT INTO col_test (id, a, b)
+VALUES (1, 'skip1', 1), (2, 'skip2', 2), (1003, 'n3', 60)
+ON CONFLICT (id) DO NOTHING;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, insert_count, insert_rows, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test'
+ORDER BY attnum;
+ relname  | attname | insert_count | insert_rows | update_count | update_rows 
+----------+---------+--------------+-------------+--------------+-------------
+ col_test | id      |            2 |           3 |            0 |           0
+ col_test | a       |            2 |           3 |            1 |           3
+ col_test | b       |            2 |           3 |            0 |           0
+(3 rows)
+
+-- =========================================================================
+-- 7. MERGE (INSERT + UPDATE + DELETE in one statement)
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE m_target (
+    id int PRIMARY KEY,
+    val text,
+    qty int,
+    unused_col text
+);
+CREATE TABLE m_source (
+    id int PRIMARY KEY,
+    val text,
+    qty int,
+    action_flag text
+);
+INSERT INTO m_target (id, val, qty) VALUES
+    (1, 'old1', 10),
+    (2, 'old2', 20),
+    (3, 'old3', 30);
+INSERT INTO m_source (id, val, qty, action_flag) VALUES
+    (1, 'upd1', 100, 'u'),
+    (2, 'upd2', 200, 'u'),
+    (3, 'del3', 0,   'd'),
+    (4, 'new4', 400, 'i'),
+    (5, 'new5', 500, 'i'),
+    (6, 'new6', 600, 'i');
+ANALYZE m_target;
+ANALYZE m_source;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+-- Expect: 2 matched updates, 1 matched delete, 3 non-matched inserts
+MERGE INTO m_target t
+USING m_source s ON t.id = s.id
+WHEN MATCHED AND s.action_flag = 'd' THEN
+    DELETE
+WHEN MATCHED THEN
+    UPDATE SET val = s.val, qty = t.qty + s.qty
+WHEN NOT MATCHED THEN
+    INSERT (id, val, qty) VALUES (s.id, s.val, s.qty);
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname IN ('m_target', 'm_source')
+ORDER BY relname, attnum;
+ relname  |   attname   | select_count | select_rows | insert_count | insert_rows | update_count | update_rows 
+----------+-------------+--------------+-------------+--------------+-------------+--------------+-------------
+ m_source | id          |            1 |           6 |            0 |           0 |            0 |           0
+ m_source | val         |            1 |           6 |            0 |           0 |            0 |           0
+ m_source | qty         |            1 |           6 |            0 |           0 |            0 |           0
+ m_source | action_flag |            1 |           6 |            0 |           0 |            0 |           0
+ m_target | id          |            1 |           3 |            1 |           3 |            0 |           0
+ m_target | val         |            0 |           0 |            1 |           3 |            1 |           2
+ m_target | qty         |            1 |           3 |            1 |           3 |            1 |           2
+(7 rows)
+
+DROP TABLE m_source;
+DROP TABLE m_target;
+-- =========================================================================
+-- 8. User views: stats recorded on underlying table, NOT on the view
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE VIEW col_test_view AS SELECT id, a FROM col_test;
+SELECT id, a FROM col_test_view WHERE id = 1;
+ id | a  
+----+----
+  1 | c1
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname FROM pg_stat_columns WHERE relname = 'col_test_view';
+ relname 
+---------
+(0 rows)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test'
+ORDER BY attnum;
+ relname  | attname | select_count | select_rows 
+----------+---------+--------------+-------------
+ col_test | id      |            1 |           1
+ col_test | a       |            1 |           1
+(2 rows)
+
+DROP VIEW col_test_view;
+-- =========================================================================
+-- 9. Parallel Seq Scan: workers must NOT inflate select_count
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE par_test (id int, v int);
+INSERT INTO par_test SELECT g, g FROM generate_series(1, 50000) AS g;
+ANALYZE par_test;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 2;
+SELECT sum(v) FROM par_test;
+    sum     
+------------
+ 1250025000
+(1 row)
+
+RESET max_parallel_workers_per_gather;
+RESET min_parallel_table_scan_size;
+RESET parallel_tuple_cost;
+RESET parallel_setup_cost;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'par_test'
+ORDER BY attnum;
+ relname  | attname | select_count | select_rows 
+----------+---------+--------------+-------------
+ par_test | v       |            1 |       50000
+(1 row)
+
+DROP TABLE par_test;
+-- =========================================================================
+-- 10. track = 'top' vs 'all' for CALL, DO blocks, and AFTER triggers
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE nest_tbl (id int PRIMARY KEY, v int);
+CREATE TABLE nest_audit (id int);
+INSERT INTO nest_tbl VALUES (1, 10);
+CREATE PROCEDURE p_read_nest() LANGUAGE plpgsql AS $$
+DECLARE
+    x int;
+BEGIN
+    SELECT v INTO x FROM nest_tbl WHERE id = 1;
+END;
+$$;
+CREATE FUNCTION trg_nest_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO nest_audit (id) VALUES (NEW.id);
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER t_nest_audit
+AFTER UPDATE ON nest_tbl
+FOR EACH ROW EXECUTE FUNCTION trg_nest_audit();
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SET pg_stat_columns.track = 'top';
+CALL p_read_nest();
+DO $$
+DECLARE
+    x int;
+BEGIN
+    SELECT v INTO x FROM nest_tbl WHERE id = 1;
+END;
+$$;
+UPDATE nest_tbl SET v = 20 WHERE id = 1;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, insert_count, update_count
+FROM pg_stat_columns
+WHERE relname IN ('nest_tbl', 'nest_audit')
+ORDER BY relname, attnum;
+ relname  | attname | select_count | insert_count | update_count 
+----------+---------+--------------+--------------+--------------
+ nest_tbl | id      |            1 |            0 |            0
+ nest_tbl | v       |            0 |            0 |            1
+(2 rows)
+
+SET pg_stat_columns.track = 'all';
+CALL p_read_nest();
+DO $$
+DECLARE
+    x int;
+BEGIN
+    SELECT v INTO x FROM nest_tbl WHERE id = 1;
+END;
+$$;
+UPDATE nest_tbl SET v = 30 WHERE id = 1;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, insert_count, update_count
+FROM pg_stat_columns
+WHERE relname IN ('nest_tbl', 'nest_audit')
+ORDER BY relname, attnum;
+  relname   | attname | select_count | insert_count | update_count 
+------------+---------+--------------+--------------+--------------
+ nest_audit | id      |            0 |            1 |            0
+ nest_tbl   | id      |            4 |            0 |            0
+ nest_tbl   | v       |            2 |            0 |            2
+(3 rows)
+
+RESET pg_stat_columns.track;
+DROP TRIGGER t_nest_audit ON nest_tbl;
+DROP FUNCTION trg_nest_audit();
+DROP PROCEDURE p_read_nest();
+DROP TABLE nest_audit;
+DROP TABLE nest_tbl;
+-- =========================================================================
+-- 11. Partitioned table: SELECT sum(val), UPDATE, and routed INSERT
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE part_test (id int, val int) PARTITION BY RANGE (id);
+CREATE TABLE part_test_1 PARTITION OF part_test FOR VALUES FROM (1) TO (501);
+CREATE TABLE part_test_2 PARTITION OF part_test FOR VALUES FROM (501) TO (1001);
+INSERT INTO part_test (id, val) SELECT g, g FROM generate_series(1, 1000) AS g;
+SELECT sum(val) FROM part_test;
+  sum   
+--------
+ 500500
+(1 row)
+
+UPDATE part_test SET val = val + 1 WHERE id <= 750;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'part_test'
+ORDER BY attnum;
+  relname  | attname | select_count | select_rows | insert_count | insert_rows | update_count | update_rows 
+-----------+---------+--------------+-------------+--------------+-------------+--------------+-------------
+ part_test | id      |            1 |        1000 |            1 |        1000 |            0 |           0
+ part_test | val     |            2 |        2000 |            1 |        1000 |            1 |         750
+(2 rows)
+
+DROP TABLE part_test;
+-- =========================================================================
+-- 12. Nested empty-bitmap query (SELECT count(*)) subtracted from outer
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE leak_tbl (id int PRIMARY KEY, v int);
+INSERT INTO leak_tbl SELECT g, g FROM generate_series(1, 500) AS g;
+ANALYZE leak_tbl;
+CREATE FUNCTION count_leak_tbl() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    cnt bigint;
+BEGIN
+    SELECT count(*) INTO cnt FROM leak_tbl;
+    RETURN cnt;
+END;
+$$;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SELECT id, count_leak_tbl() FROM leak_tbl WHERE id = 1;
+ id | count_leak_tbl 
+----+----------------
+  1 |            500
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns
+WHERE relname = 'leak_tbl'
+ORDER BY attnum;
+ relname  | attname | select_count | select_rows 
+----------+---------+--------------+-------------
+ leak_tbl | id      |            1 |           1
+(1 row)
+
+DROP FUNCTION count_leak_tbl();
+DROP TABLE leak_tbl;
+-- =========================================================================
+-- 13. Unconsumed data-modifying CTE finished in ExecutorFinish
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+CREATE TABLE cte_tbl (id int PRIMARY KEY, v int);
+INSERT INTO cte_tbl SELECT g, g FROM generate_series(1, 20) AS g;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+WITH u AS (
+    UPDATE cte_tbl SET v = v + 1 WHERE id <= 10 RETURNING id
+)
+SELECT 1;
+ ?column? 
+----------
+        1
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'cte_tbl' AND attname = 'v';
+ relname | attname | update_count | update_rows 
+---------+---------+--------------+-------------
+ cte_tbl | v       |            1 |          10
+(1 row)
+
+DROP TABLE cte_tbl;
+-- =========================================================================
+-- 14. Transactional DROP COLUMN (ROLLBACK vs COMMIT) & DROP TABLE
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+UPDATE col_test SET a = 'drop_check' WHERE id = 1;
+BEGIN;
+ALTER TABLE col_test DROP COLUMN a;
+ROLLBACK;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test' AND attname = 'a';
+ relname  | attname | update_count | update_rows 
+----------+---------+--------------+-------------
+ col_test | a       |            1 |           1
+(1 row)
+
+ALTER TABLE col_test DROP COLUMN a;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT relname, attname, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'col_test'
+ORDER BY attnum;
+ relname  | attname | update_count | update_rows 
+----------+---------+--------------+-------------
+ col_test | id      |            0 |           0
+(1 row)
+
+-- Confirm pg_stat_columns NEVER tracked itself or any view
+SELECT DISTINCT relname FROM pg_stat_columns ORDER BY relname;
+ relname  
+----------
+ col_test
+(1 row)
+
+DROP TABLE col_test;
+SELECT pg_stat_columns_reset();
+ pg_stat_columns_reset 
+-----------------------
+ 
+(1 row)
+
+SELECT entry_count, skipped FROM pg_stat_columns_info();
+ entry_count | skipped 
+-------------+---------
+           0 |       0
+(1 row)
+
+DROP EXTENSION pg_stat_columns;

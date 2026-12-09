@@ -1,0 +1,68 @@
+# Lima VM template: Rocky Linux 9 + PostgreSQL 19 (PGDG) for building and
+# testing pg_stat_columns on native ARM64/x86_64 Linux.
+#
+# Usage:
+#   limactl start --name=rocky9-pg19 lima/rocky9-pg19.yaml
+#   limactl shell rocky9-pg19
+
+minimumLimaVersion: 2.0.0
+
+vmType: vz
+mountType: virtiofs
+
+cpus: 4
+memory: "4GiB"
+disk: "20GiB"
+
+base:
+  - template:_images/rocky-9
+  - template:_default/mounts
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euxo pipefail
+
+      ARCH="$(uname -m)"
+
+      # Enable CRB (needed for llvm-devel / clang / PG extension build deps)
+      dnf install -y dnf-plugins-core
+      dnf config-manager --set-enabled crb
+
+      # Build toolchain
+      dnf install -y gcc make clang llvm-devel redhat-rpm-config git rsync
+
+      # Official PGDG repository for EL-9
+      if ! rpm -q pgdg-redhat-repo >/dev/null 2>&1; then
+        dnf install -y "https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-${ARCH}/pgdg-redhat-repo-latest.noarch.rpm"
+      fi
+
+      # Disable distro PostgreSQL module and install PostgreSQL 19
+      dnf -qy module disable postgresql
+      dnf install -y postgresql19-server postgresql19-devel postgresql19-contrib
+
+      # Put PostgreSQL 19 binaries on PATH for all login shells
+      cat <<'PROFILE' > /etc/profile.d/pgsql-19.sh
+      export PATH="/usr/pgsql-19/bin:$PATH"
+      PROFILE
+      chmod 644 /etc/profile.d/pgsql-19.sh
+
+probes:
+  - description: "PostgreSQL 19 pg_config is installed"
+    script: |
+      #!/bin/bash
+      test -x /usr/pgsql-19/bin/pg_config
+    hint: |
+      Check /var/log/cloud-init-output.log inside the VM if PGDG installation failed.
+
+message: |
+  Rocky Linux 9 + PostgreSQL 19 VM is ready!
+  Enter the VM with:
+    limactl shell {{.Name}}
+
+  Build and test pg_stat_columns inside the VM (copies source to ~/pg_stat_columns
+  to avoid mixing macOS and Linux object files):
+    rsync -a --delete --exclude '*.o' --exclude '*.dylib' --exclude '*.so' --exclude '.git' \
+      /Users/<user>/path/to/pg_stat_columns/ ~/pg_stat_columns/
+    cd ~/pg_stat_columns && make && ./run_tests.sh
