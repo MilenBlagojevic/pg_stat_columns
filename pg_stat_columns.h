@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * pg_stat_columns.h
- *		Shared definitions for pg_stat_columns (PostgreSQL 19+).
+ *		Shared definitions for pg_stat_columns (PostgreSQL 18+).
  *
  * Tracks per-column SELECT, INSERT, and UPDATE statement counts,
  * actual selected/inserted/updated row counts, and last-seen timestamps
@@ -95,7 +95,7 @@ typedef struct PgStat_ColumnSnapshotEntry
 } PgStat_ColumnSnapshotEntry;
 
 /*
- * Pack/unpack (Oid relid, AttrNumber attnum) losslessly into PostgreSQL 19's
+ * Pack/unpack (Oid relid, AttrNumber attnum) losslessly into PostgreSQL 18+'s
  * 64-bit PgStat_HashKey.objid.
  */
 static inline uint64
@@ -130,13 +130,18 @@ extern void pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
 								  int64 sel_rows, int64 ins_rows, int64 upd_rows,
 								  TimestampTz now);
 extern void pgsc_drop_column_stat_transactional(Oid dboid, Oid relid, AttrNumber attnum);
+extern void pgsc_note_database_drop(void);
 extern void pgsc_reset_stats(Oid dboid, Oid relid, AttrNumber attnum,
 							 bool has_db, bool has_rel, bool has_att);
 extern void pgsc_collect_stats(Oid filter_dboid, bool show_all_dbs,
 							   PgStat_ColumnSnapshotEntry **out_entries,
 							   int *out_count);
+extern bool pgsc_has_any_entries_fast(void);
 extern uint64 pgsc_get_entry_count(void);
 extern uint64 pgsc_get_skipped_count(void);
 extern TimestampTz pgsc_get_stats_reset(void);
+extern uint32 pgsc_set_worker_track(bool track_this);
+extern void pgsc_restore_worker_track(uint32 prev_val);
+extern bool pgsc_get_leader_worker_track(void);
 
 #endif							/* PG_STAT_COLUMNS_H */

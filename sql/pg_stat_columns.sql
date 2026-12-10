@@ -1,4 +1,4 @@
--- Regression tests for pg_stat_columns 0.9 (PostgreSQL 19+)
+-- Regression tests for pg_stat_columns 0.9 (PostgreSQL 18+)
 
 CREATE EXTENSION pg_stat_columns;
 
@@ -424,21 +424,28 @@ DROP FUNCTION count_leak_tbl();
 DROP TABLE leak_tbl;
 
 -- =========================================================================
--- 13. Unconsumed data-modifying CTE finished in ExecutorFinish
+-- 13. Unconsumed data-modifying CTE finished in ExecutorFinish (DML + SELECT)
 -- =========================================================================
 SELECT pg_stat_columns_reset();
 CREATE TABLE cte_tbl (id int PRIMARY KEY, v int);
+CREATE TABLE cte_dst (v int);
 INSERT INTO cte_tbl SELECT g, g FROM generate_series(1, 20) AS g;
 SELECT pg_stat_columns_reset();
 WITH u AS (
     UPDATE cte_tbl SET v = v + 1 WHERE id <= 10 RETURNING id
 )
 SELECT 1;
+WITH ins AS (
+    INSERT INTO cte_dst SELECT v FROM cte_tbl WHERE id <= 5 RETURNING v
+)
+SELECT 1;
 SELECT pg_stat_force_next_flush();
-SELECT relname, attname, update_count, update_rows
+SELECT relname, attname, select_count, select_rows, insert_count, insert_rows,
+       update_count, update_rows
 FROM pg_stat_columns
-WHERE relname = 'cte_tbl' AND attname = 'v';
-DROP TABLE cte_tbl;
+WHERE relname IN ('cte_tbl', 'cte_dst')
+ORDER BY relname, attnum;
+DROP TABLE cte_dst, cte_tbl;
 
 -- =========================================================================
 -- 14. COPY FROM and COPY TO (explicit columns, all columns, defaults, query)
@@ -527,7 +534,222 @@ ORDER BY attnum;
 -- Confirm pg_stat_columns NEVER tracked itself or any view
 SELECT DISTINCT relname FROM pg_stat_columns ORDER BY relname;
 
+-- Verify transactional DROP TABLE (ROLLBACK preserves, COMMIT cleans up without reset)
+BEGIN;
 DROP TABLE col_test;
+ROLLBACK;
+SELECT pg_stat_force_next_flush();
+SELECT entry_count FROM pg_stat_columns_info();
+
+DROP TABLE col_test;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname FROM pg_stat_columns;
+SELECT entry_count, skipped FROM pg_stat_columns_info();
+
+-- =========================================================================
+-- 16. EXECUTE, cursor FETCH (incl. FETCH 0), CREATE TABLE AS, EXPLAIN ANALYZE
+-- =========================================================================
 SELECT pg_stat_columns_reset();
+CREATE TABLE util_tbl (id int PRIMARY KEY, a text, b int);
+INSERT INTO util_tbl SELECT g, 'u' || g, g * 10 FROM generate_series(1, 5) AS g;
+ANALYZE util_tbl;
+
+-- Prepared EXECUTE under track = 'top'
+SELECT pg_stat_columns_reset();
+PREPARE p_util(int) AS SELECT a FROM util_tbl WHERE id = $1;
+EXECUTE p_util(2);
+DEALLOCATE p_util;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 'util_tbl' ORDER BY attnum;
+
+-- Cursor FETCH 0 (NoMovementScanDirection) + multi-batch FETCH (select_count = 1)
+SELECT pg_stat_columns_reset();
+BEGIN;
+DECLARE util_cur CURSOR FOR SELECT b FROM util_tbl ORDER BY id;
+FETCH 0 FROM util_cur;
+FETCH 2 FROM util_cur;
+FETCH 3 FROM util_cur;
+CLOSE util_cur;
+COMMIT;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 'util_tbl' ORDER BY attnum;
+
+-- CREATE TABLE AS under track = 'top'
+SELECT pg_stat_columns_reset();
+CREATE TABLE util_ctas AS SELECT a FROM util_tbl;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 'util_tbl' ORDER BY attnum;
+DROP TABLE util_ctas;
+
+-- EXPLAIN ANALYZE under track = 'top'
+SELECT pg_stat_columns_reset();
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT b FROM util_tbl WHERE id = 1;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 'util_tbl' ORDER BY attnum;
+
+DROP TABLE util_tbl;
+
+-- =========================================================================
+-- 17. Nested parallel query under track = 'top' & 3-level nested propagation
+-- =========================================================================
+SELECT pg_stat_columns_reset();
+CREATE TABLE par_nest_tbl (id int, v int);
+INSERT INTO par_nest_tbl SELECT g, g FROM generate_series(1, 5000) AS g;
+ANALYZE par_nest_tbl;
+SELECT pg_stat_columns_reset();
+
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET max_parallel_workers_per_gather = 2;
+DO $$
+DECLARE
+    s bigint;
+BEGIN
+    SELECT sum(v) INTO s FROM par_nest_tbl;
+END;
+$$;
+RESET min_parallel_table_scan_size;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET max_parallel_workers_per_gather;
+SELECT pg_stat_force_next_flush();
+-- Must be 0 rows (parallel workers must not emit select_count = 0 entries)
+SELECT count(*) AS nested_parallel_entries
+FROM pg_stat_columns WHERE relname = 'par_nest_tbl';
+DROP TABLE par_nest_tbl;
+
+-- 3-level nesting: A (t_outer) -> B (t_mid) -> C (t_outer) must not leak C into A
+SELECT pg_stat_columns_reset();
+CREATE TABLE t_outer (id int, v int);
+CREATE TABLE t_mid (id int);
+INSERT INTO t_outer SELECT g, g FROM generate_series(1, 5) AS g;
+INSERT INTO t_mid VALUES (1);
+CREATE FUNCTION fn_inner_c() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    c bigint;
+BEGIN
+    SELECT count(*) INTO c FROM t_outer;
+    RETURN c;
+END;
+$$;
+CREATE FUNCTION fn_mid_b() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    r bigint;
+BEGIN
+    SELECT fn_inner_c() INTO r FROM t_mid;
+    RETURN r;
+END;
+$$;
+SELECT pg_stat_columns_reset();
+SELECT sum(v + fn_mid_b()) FROM t_outer;
+SELECT pg_stat_force_next_flush();
+-- Outer scans 5 rows; each row invokes C (5 * 5 = 25 nested scans) which must be subtracted
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 't_outer' ORDER BY attnum;
+DROP FUNCTION fn_mid_b();
+DROP FUNCTION fn_inner_c();
+DROP TABLE t_mid, t_outer;
+
+-- =========================================================================
+-- 18. Partition pruning, whole-row, >8 indexes, filtered reset, ACLs, GUCs
+-- =========================================================================
+-- Partition pruning (only unpruned partition scanned)
+SELECT pg_stat_columns_reset();
+CREATE TABLE prune_part (id int, v text) PARTITION BY RANGE (id);
+CREATE TABLE prune_part_1 PARTITION OF prune_part FOR VALUES FROM (1) TO (100);
+CREATE TABLE prune_part_2 PARTITION OF prune_part FOR VALUES FROM (100) TO (200);
+CREATE TABLE prune_part_3 PARTITION OF prune_part FOR VALUES FROM (200) TO (300);
+INSERT INTO prune_part VALUES (10, 'p1'), (110, 'p2'), (210, 'p3');
+ANALYZE prune_part;
+SELECT pg_stat_columns_reset();
+SELECT v FROM prune_part WHERE id = 10;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 'prune_part' ORDER BY attnum;
+DROP TABLE prune_part;
+
+-- Whole-row reference (SELECT w FROM wr_tbl w)
+SELECT pg_stat_columns_reset();
+CREATE TABLE wr_tbl (id int, x int, y text);
+INSERT INTO wr_tbl VALUES (1, 10, 'a'), (2, 20, 'b');
+SELECT pg_stat_columns_reset();
+SELECT w FROM wr_tbl w ORDER BY id;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 'wr_tbl' ORDER BY attnum;
+DROP TABLE wr_tbl;
+
+-- Table with > 8 indexes (exercises idx_overflow fallback + list_free fix)
+SELECT pg_stat_columns_reset();
+CREATE TABLE many_idx (
+    id int PRIMARY KEY,
+    c1 int, c2 int, c3 int, c4 int, c5 int, c6 int, c7 int, c8 int, c9 int
+);
+CREATE INDEX many_idx_1 ON many_idx (c1);
+CREATE INDEX many_idx_2 ON many_idx (c2);
+CREATE INDEX many_idx_3 ON many_idx (c3);
+CREATE INDEX many_idx_4 ON many_idx (c4);
+CREATE INDEX many_idx_5 ON many_idx (c5);
+CREATE INDEX many_idx_6 ON many_idx (c6);
+CREATE INDEX many_idx_7 ON many_idx (c7);
+CREATE INDEX many_idx_8 ON many_idx (c8);
+CREATE INDEX many_idx_9 ON many_idx (c9);
+INSERT INTO many_idx SELECT g, g, g, g, g, g, g, g, g, g FROM generate_series(1, 500) AS g;
+ANALYZE many_idx;
+SELECT pg_stat_columns_reset();
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SELECT c9 FROM many_idx WHERE c9 = 42;
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, select_rows
+FROM pg_stat_columns WHERE relname = 'many_idx' ORDER BY attnum;
+DROP TABLE many_idx;
+
+-- Filtered pg_stat_columns_reset(relid => ...) scopes to current DB
+SELECT pg_stat_columns_reset();
+CREATE TABLE rst_a (id int, v int);
+CREATE TABLE rst_b (id int, v int);
+INSERT INTO rst_a VALUES (1, 1);
+INSERT INTO rst_b VALUES (1, 1);
+SELECT pg_stat_force_next_flush();
+SELECT pg_stat_columns_reset(relid => 'rst_a'::regclass);
+SELECT relname, attname, insert_count FROM pg_stat_columns ORDER BY relname, attnum;
+SELECT pg_stat_columns_reset(relid => 'rst_b'::regclass, attnum => 1::int2);
+SELECT relname, attname, insert_count FROM pg_stat_columns ORDER BY relname, attnum;
+
+-- track = 'none' and track_timestamps = off
+SELECT pg_stat_columns_reset();
+SET pg_stat_columns.track = 'none';
+SELECT id FROM rst_a;
+RESET pg_stat_columns.track;
+SET pg_stat_columns.track_timestamps = off;
+SELECT v FROM rst_a;
+RESET pg_stat_columns.track_timestamps;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, last_select IS NOT NULL AS has_ts
+FROM pg_stat_columns WHERE relname = 'rst_a' ORDER BY attnum;
+
+-- pg_stat_columns_all and pg_stat_columns(true) authorization (requires pg_read_all_stats)
+CREATE ROLE pgsc_unpriv;
+SET ROLE pgsc_unpriv;
+SELECT count(*) FROM pg_stat_columns_all;
+SELECT count(*) FROM pg_stat_columns(true);
+RESET ROLE;
+GRANT pg_read_all_stats TO pgsc_unpriv;
+SET ROLE pgsc_unpriv;
+SELECT count(*) >= 1 AS can_read_all FROM pg_stat_columns_all;
+RESET ROLE;
+DROP ROLE pgsc_unpriv;
+
+DROP TABLE rst_a, rst_b;
+SELECT pg_stat_force_next_flush();
 SELECT entry_count, skipped FROM pg_stat_columns_info();
 DROP EXTENSION pg_stat_columns;

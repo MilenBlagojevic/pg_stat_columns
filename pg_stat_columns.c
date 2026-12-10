@@ -3,7 +3,7 @@
  * pg_stat_columns.c
  *		Track per-column SELECT, INSERT, and UPDATE statement counts and
  *		actual selected/inserted/updated row counts for user tables using
- *		PostgreSQL 19's Custom Cumulative Statistics API.
+ *		PostgreSQL 18+'s Custom Cumulative Statistics API.
  *
  * Architecture:
  *   - ExecutorRun_hook: captures per-table + leaf-partition row deltas via
@@ -30,8 +30,10 @@
 #include "access/sysattr.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_class_d.h"
+#include "catalog/pg_database_d.h"
 #include "catalog/objectaccess.h"
 #include "executor/executor.h"
 #include "fmgr.h"
@@ -182,9 +184,9 @@ static int	pgsc_frame_get_or_add_slot(PgscRunFrame *frame, Oid relid,
 static void pgsc_slot_merge_perminfo(PgscLogicalSlot *slot,
 									 const RTEPermissionInfo *perminfo);
 static void pgsc_frame_add_phys(PgscRunFrame *frame, int slot_idx,
-								Oid relid, Relation rel);
+								Oid relid, Relation rel, bool check_dup);
 static bool pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
-							   bool track_this, bool dml_only);
+							   bool track_this);
 static void pgsc_finish_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
 							  bool track_this, bool count_stmts,
 							  bool is_worker);
@@ -200,7 +202,7 @@ static void pgsc_record_slot(const PgscLogicalSlot *slot,
 							 bool count_stmts,
 							 int64 sel_rows, int64 ins_rows, int64 upd_rows,
 							 TimestampTz now);
-static void pgsc_record_copy(const CopyStmt *cstmt, uint64 nprocessed);
+static void pgsc_record_copy(const CopyStmt *cstmt, Oid relid, uint64 nprocessed);
 
 /* SQL-callable functions */
 PG_FUNCTION_INFO_V1(pg_stat_columns);
@@ -477,9 +479,19 @@ pgsc_read_phys_siu(const PgscPhysRel *phys,
 
 		if (rel != NULL)
 		{
-			List	   *idxlist = rel->rd_indexvalid ? rel->rd_indexlist : RelationGetIndexList(rel);
-			bool		free_idxlist = !rel->rd_indexvalid;
+			List	   *idxlist;
+			bool		free_idxlist = false;
 			ListCell   *lc;
+
+			if (rel->rd_indexvalid)
+			{
+				idxlist = rel->rd_indexlist;
+			}
+			else
+			{
+				idxlist = RelationGetIndexList(rel);
+				free_idxlist = true;
+			}
 
 			foreach(lc, idxlist)
 			{
@@ -598,22 +610,26 @@ pgsc_slot_merge_perminfo(PgscLogicalSlot *slot, const RTEPermissionInfo *perminf
 
 /*
  * Attach a physical heap table (regular table or leaf partition) to a slot,
- * deduplicating by (slot_idx, relid) and snapshotting its initial counters.
+ * deduplicating by (slot_idx, relid) when check_dup is true (e.g. self-joins)
+ * and snapshotting its initial counters.
  */
 static void
 pgsc_frame_add_phys(PgscRunFrame *frame, int slot_idx,
-					Oid relid, Relation rel)
+					Oid relid, Relation rel, bool check_dup)
 {
 	PgscPhysRel *phys;
 
-	for (int i = 0; i < frame->nphys; i++)
+	if (check_dup)
 	{
-		if (frame->phys[i].slot_idx == slot_idx &&
-			frame->phys[i].relid == relid)
+		for (int i = 0; i < frame->nphys; i++)
 		{
-			if (frame->phys[i].rel == NULL && rel != NULL)
-				frame->phys[i].rel = rel;
-			return;
+			if (frame->phys[i].slot_idx == slot_idx &&
+				frame->phys[i].relid == relid)
+			{
+				if (frame->phys[i].rel == NULL && rel != NULL)
+					frame->phys[i].rel = rel;
+				return;
+			}
 		}
 	}
 
@@ -663,14 +679,12 @@ pgsc_frame_add_phys(PgscRunFrame *frame, int slot_idx,
 
 /*
  * Build a PgscRunFrame for queryDesc, snapshotting all relevant tables and
- * leaf partitions (via PlannedStmt->appendRelations).
- *
- * When dml_only is true (called from ExecutorFinish for unconsumed modifying
- * CTEs), only slots with INSERT or UPDATE activity are recorded.
+ * unpruned leaf partitions (via PlannedStmt->appendRelations and
+ * EState->es_unpruned_relids).
  */
 static bool
 pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
-				   bool track_this, bool dml_only)
+				   bool track_this)
 {
 	EState	   *estate;
 	List	   *permInfos;
@@ -739,8 +753,7 @@ pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
 			!bms_is_empty(perminfo->updatedCols) ||
 			(pgsc_track_defaults && (perminfo->requiredPerms & ACL_INSERT) != 0);
 
-		has_work = dml_only ? has_dml :
-			(has_dml || !bms_is_empty(perminfo->selectedCols));
+		has_work = has_dml || !bms_is_empty(perminfo->selectedCols);
 
 		if (!has_work && active_run_frame == NULL)
 			continue;
@@ -757,13 +770,15 @@ pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
 			pgsc_slot_merge_perminfo(&frame->slots[slot_idx], perminfo);
 
 		if (rte->relkind == RELKIND_RELATION)
-			pgsc_frame_add_phys(frame, slot_idx, perminfo->relid, open_rel);
+			pgsc_frame_add_phys(frame, slot_idx, perminfo->relid, open_rel,
+								frame->slots[slot_idx].bms_owned);
 	}
 
 	/*
 	 * Pass 2: map partitioned/inherited leaf children via appendRelations so
 	 * partitioned tables sum actual child tabstat deltas instead of relying
-	 * on whole-query es_processed.
+	 * on whole-query es_processed. Respect es_unpruned_relids so initial
+	 * partition pruning is never defeated by opening/locking pruned children.
 	 */
 	if (frame->nslots > 0 && queryDesc->plannedstmt->appendRelations != NIL)
 	{
@@ -796,6 +811,11 @@ pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
 				(int) appinfo->parent_relid > rtlen)
 				continue;
 
+			/* Skip partitions eliminated by initial partition pruning */
+			if (estate->es_unpruned_relids != NULL &&
+				!bms_is_member(appinfo->child_relid, estate->es_unpruned_relids))
+				continue;
+
 			/* Walk to root parent in case of multi-level sub-partitioning */
 			while (root_rti <= (Index) rtlen && parent_of[root_rti] != 0)
 				root_rti = parent_of[root_rti];
@@ -816,7 +836,9 @@ pgsc_prepare_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
 						 appinfo->child_relid <= estate->es_range_table_size) ?
 				estate->es_relations[appinfo->child_relid - 1] : NULL;
 
-			pgsc_frame_add_phys(frame, parent_slot_idx, child_rte->relid, child_rel);
+			pgsc_frame_add_phys(frame, parent_slot_idx, child_rte->relid,
+								child_rel,
+								frame->slots[parent_slot_idx].bms_owned);
 		}
 
 		if (parent_of != inline_parent_of)
@@ -867,19 +889,32 @@ pgsc_finish_frame(PgscRunFrame *frame, QueryDesc *queryDesc,
 			raw_upd = (upd_after > phys->upd_before) ? (upd_after - phys->upd_before) : 0;
 		}
 
-		/* Propagate raw delta so any enclosing frame excludes nested work */
+		/*
+		 * Propagate raw delta up to the nearest enclosing frame that tracks
+		 * this physical relation (walking past intermediate frames that do
+		 * not touch it, and stopping at the first match to avoid double
+		 * subtraction).
+		 */
 		if (frame->prev != NULL &&
 			(raw_sel > 0 || raw_idx_ret > 0 || raw_ins > 0 || raw_upd > 0))
 		{
-			for (int j = 0; j < frame->prev->nphys; j++)
+			for (PgscRunFrame *anc = frame->prev; anc != NULL; anc = anc->prev)
 			{
-				if (frame->prev->phys[j].relid == phys->relid)
+				bool		matched = false;
+
+				for (int j = 0; j < anc->nphys; j++)
 				{
-					frame->prev->phys[j].child_sel += raw_sel;
-					frame->prev->phys[j].child_idx_ret += raw_idx_ret;
-					frame->prev->phys[j].child_ins += raw_ins;
-					frame->prev->phys[j].child_upd += raw_upd;
+					if (anc->phys[j].relid == phys->relid)
+					{
+						anc->phys[j].child_sel += raw_sel;
+						anc->phys[j].child_idx_ret += raw_idx_ret;
+						anc->phys[j].child_ins += raw_ins;
+						anc->phys[j].child_upd += raw_upd;
+						matched = true;
+					}
 				}
+				if (matched)
+					break;
 			}
 		}
 
@@ -1217,15 +1252,38 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 				 uint64 count)
 {
 	int			my_nest_level = nesting_level;
-	volatile bool track_this = pgsc_enabled(my_nest_level);
-	volatile bool first_run = (queryDesc != NULL && !queryDesc->already_executed);
 	volatile bool is_worker = IsParallelWorker();
+	volatile bool track_this;
+	volatile bool was_executed = (queryDesc != NULL && queryDesc->already_executed);
 	volatile bool need_snapshot = false;
+	volatile bool set_worker_flag = false;
+	volatile uint32 prev_worker_flag = 0;
 	PgscRunFrame frame;
 
-	need_snapshot = pgsc_prepare_frame(&frame, queryDesc, track_this, false);
+	if (direction == NoMovementScanDirection)
+	{
+		if (prev_ExecutorRun)
+			prev_ExecutorRun(queryDesc, direction, count);
+		else
+			standard_ExecutorRun(queryDesc, direction, count);
+		return;
+	}
+
+	if (is_worker)
+		track_this = pgsc_stats_registered && pgsc_get_leader_worker_track();
+	else
+		track_this = pgsc_enabled(my_nest_level);
+
+	need_snapshot = pgsc_prepare_frame(&frame, queryDesc, track_this);
 	if (need_snapshot)
 		active_run_frame = &frame;
+
+	if (!is_worker && queryDesc != NULL && queryDesc->estate != NULL &&
+		queryDesc->estate->es_use_parallel_mode)
+	{
+		prev_worker_flag = pgsc_set_worker_track(track_this);
+		set_worker_flag = true;
+	}
 
 	nesting_level++;
 	PG_TRY();
@@ -1236,11 +1294,17 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 			standard_ExecutorRun(queryDesc, direction, count);
 
 		if (need_snapshot)
+		{
+			bool		first_run = (!was_executed && queryDesc->already_executed);
+
 			pgsc_finish_frame(&frame, queryDesc, track_this, first_run, is_worker);
+		}
 	}
 	PG_FINALLY();
 	{
 		nesting_level--;
+		if (set_worker_flag)
+			pgsc_restore_worker_track(prev_worker_flag);
 		if (need_snapshot)
 			active_run_frame = frame.prev;
 		pgsc_cleanup_frame(&frame);
@@ -1257,16 +1321,21 @@ static void
 pgsc_ExecutorFinish(QueryDesc *queryDesc)
 {
 	int			my_nest_level = nesting_level;
-	volatile bool track_this = pgsc_enabled(my_nest_level);
 	volatile bool is_worker = IsParallelWorker();
+	volatile bool track_this;
 	volatile bool need_snapshot = false;
 	PgscRunFrame frame;
+
+	if (is_worker)
+		track_this = pgsc_stats_registered && pgsc_get_leader_worker_track();
+	else
+		track_this = pgsc_enabled(my_nest_level);
 
 	if (queryDesc != NULL &&
 		queryDesc->plannedstmt != NULL &&
 		queryDesc->plannedstmt->hasModifyingCTE)
 	{
-		need_snapshot = pgsc_prepare_frame(&frame, queryDesc, track_this, true);
+		need_snapshot = pgsc_prepare_frame(&frame, queryDesc, track_this);
 		if (need_snapshot)
 			active_run_frame = &frame;
 	}
@@ -1302,9 +1371,8 @@ pgsc_ExecutorFinish(QueryDesc *queryDesc)
  * ExecutorRun_hook instead.
  */
 static void
-pgsc_record_copy(const CopyStmt *cstmt, uint64 nprocessed)
+pgsc_record_copy(const CopyStmt *cstmt, Oid relid, uint64 nprocessed)
 {
-	Oid			relid;
 	Relation	rel;
 	TupleDesc	tupdesc;
 	int64		rows = (int64) nprocessed;
@@ -1313,11 +1381,14 @@ pgsc_record_copy(const CopyStmt *cstmt, uint64 nprocessed)
 	if (cstmt == NULL || cstmt->relation == NULL || !OidIsValid(MyDatabaseId))
 		return;
 
-	rel = relation_openrv_extended(cstmt->relation, AccessShareLock, true);
-	if (rel == NULL)
+	if (!OidIsValid(relid))
+		relid = RangeVarGetRelid(cstmt->relation, NoLock, true);
+	if (!OidIsValid(relid))
 		return;
 
-	relid = RelationGetRelid(rel);
+	rel = try_relation_open(relid, AccessShareLock);
+	if (rel == NULL)
+		return;
 
 	if (!pgsc_is_trackable_relkind(relid, rel->rd_rel->relkind))
 	{
@@ -1449,22 +1520,52 @@ pgsc_ProcessUtility(PlannedStmt *pstmt,
 	volatile bool track_this = pgsc_enabled(my_nest_level);
 	volatile bool is_copy_rel = false;
 	volatile bool bump_nesting = true;
+	volatile Oid copy_relid = InvalidOid;
 	const CopyStmt *volatile cstmt = NULL;
 
-	if (pstmt != NULL && pstmt->utilityStmt != NULL &&
-		IsA(pstmt->utilityStmt, CopyStmt))
+	if (pstmt != NULL && pstmt->utilityStmt != NULL)
 	{
-		cstmt = (const CopyStmt *) pstmt->utilityStmt;
-		if (cstmt->relation != NULL)
-			is_copy_rel = true;
-		else
+		switch (nodeTag(pstmt->utilityStmt))
 		{
-			/*
-			 * COPY (SELECT ...) TO runs its query via ExecutorRun_hook; keep
-			 * nesting_level unchanged so a top-level COPY (query) is tracked
-			 * under pg_stat_columns.track = 'top'.
-			 */
-			bump_nesting = false;
+			case T_CopyStmt:
+				cstmt = (const CopyStmt *) pstmt->utilityStmt;
+				if (cstmt->relation != NULL)
+				{
+					is_copy_rel = true;
+					/*
+					 * Pre-resolve relation OID before standard_ProcessUtility
+					 * so triggers modifying search_path or renaming the table
+					 * cannot redirect attribution afterwards.
+					 */
+					if (track_this && !IsParallelWorker())
+						copy_relid = RangeVarGetRelid(cstmt->relation, NoLock, true);
+				}
+				else
+				{
+					/*
+					 * COPY (SELECT ...) TO runs its query via ExecutorRun_hook;
+					 * keep nesting_level unchanged so track = 'top' tracks it.
+					 */
+					bump_nesting = false;
+				}
+				break;
+
+			case T_ExecuteStmt:
+			case T_FetchStmt:
+			case T_CreateTableAsStmt:
+			case T_RefreshMatViewStmt:
+			case T_ExplainStmt:
+				/*
+				 * Utility statements that directly execute a top-level query
+				 * through ExecutorRun_hook keep the caller's nesting_level so
+				 * track = 'top' tracks them (plain EXPLAIN is filtered by
+				 * EXEC_FLAG_EXPLAIN_ONLY in pgsc_prepare_frame).
+				 */
+				bump_nesting = false;
+				break;
+
+			default:
+				break;
 		}
 	}
 
@@ -1480,7 +1581,7 @@ pgsc_ProcessUtility(PlannedStmt *pstmt,
 									context, params, queryEnv, dest, qc);
 
 		if (is_copy_rel && track_this && !IsParallelWorker())
-			pgsc_record_copy(cstmt, (qc != NULL) ? qc->nprocessed : 0);
+			pgsc_record_copy(cstmt, copy_relid, (qc != NULL) ? qc->nprocessed : 0);
 	}
 	PG_FINALLY();
 	{
@@ -1506,11 +1607,17 @@ pgsc_object_access(ObjectAccessType access,
 	if (!pgsc_stats_registered || access != OAT_DROP)
 		return;
 
+	if (classId == DatabaseRelationId)
+	{
+		pgsc_note_database_drop();
+		return;
+	}
+
 	if (classId != RelationRelationId || !OidIsValid(MyDatabaseId))
 		return;
 
-	/* Fast exit if no column stats exist at all */
-	if (pgsc_get_entry_count() == 0)
+	/* Fast lock-free exit if no column stats exist at all */
+	if (!pgsc_has_any_entries_fast())
 		return;
 
 	if (subId > 0)
@@ -1636,6 +1743,16 @@ pg_stat_columns_reset(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("pg_stat_columns must be loaded via \"shared_preload_libraries\"")));
+
+	/*
+	 * If relid or attnum is supplied without dbid, default to MyDatabaseId so
+	 * callers cannot accidentally drop matching OIDs/attnums in other DBs.
+	 */
+	if (!has_db && (has_rel || has_att))
+	{
+		has_db = true;
+		dboid = MyDatabaseId;
+	}
 
 	pgsc_reset_stats(dboid, relid, attnum, has_db, has_rel, has_att);
 

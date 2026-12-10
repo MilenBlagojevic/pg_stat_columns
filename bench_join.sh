@@ -9,12 +9,19 @@ if [ -z "${PG_CONFIG:-}" ]; then
         PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
     elif [ -x /opt/homebrew/opt/postgresql@19/bin/pg_config ]; then
         PG_CONFIG=/opt/homebrew/opt/postgresql@19/bin/pg_config
+    elif [ -x /usr/pgsql-18/bin/pg_config ]; then
+        PG_CONFIG=/usr/pgsql-18/bin/pg_config
+    elif [ -x /usr/lib/postgresql/18/bin/pg_config ]; then
+        PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+    elif [ -x /opt/homebrew/opt/postgresql@18/bin/pg_config ]; then
+        PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
     else
         PG_CONFIG=pg_config
     fi
 fi
 PG_BIN="$("$PG_CONFIG" --bindir)"
-BENCH_ROOT="/tmp/pgsc_bench"
+PG_VER="$("$PG_CONFIG" --version)"
+BENCH_ROOT="$(mktemp -d /tmp/pgsc_bench.XXXXXX)"
 DURATION="${DURATION:-5}"
 CLIENTS="${CLIENTS:-4}"
 ROUNDS="${ROUNDS:-3}"
@@ -23,6 +30,7 @@ cleanup() {
     if [ -f "$BENCH_ROOT/data/postmaster.pid" ]; then
         "$PG_BIN/pg_ctl" -D "$BENCH_ROOT/data" stop -m fast >/dev/null 2>&1 || true
     fi
+    rm -rf "$BENCH_ROOT"
 }
 trap cleanup EXIT
 
@@ -125,5 +133,5 @@ SQL
 }
 
 init_cluster
-run_join_rounds "Vanilla PostgreSQL 19.0" ""
-run_join_rounds "With pg_stat_columns 0.9" "pg_stat_columns"
+run_join_rounds "Vanilla $PG_VER" ""
+run_join_rounds "With pg_stat_columns 0.9 ($PG_VER)" "pg_stat_columns"
