@@ -65,6 +65,7 @@ int			pgsc_track = PGSC_TRACK_TOP;
 bool		pgsc_track_catalogs = false;
 bool		pgsc_track_timestamps = true;
 bool		pgsc_track_defaults = true;
+bool		pgsc_save = true;
 
 static const struct config_enum_entry track_options[] = {
 	{"none", PGSC_TRACK_NONE, false},
@@ -308,6 +309,17 @@ _PG_init(void)
 							 &pgsc_track_defaults,
 							 true,
 							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable("pg_stat_columns.save",
+							 "Save column statistics across server shutdowns to pg_stat/pg_stat_columns.stat.",
+							 NULL,
+							 &pgsc_save,
+							 true,
+							 PGC_SIGHUP,
 							 0,
 							 NULL,
 							 NULL,
@@ -1278,8 +1290,8 @@ pgsc_ExecutorRun(QueryDesc *queryDesc,
 	if (need_snapshot)
 		active_run_frame = &frame;
 
-	if (!is_worker && queryDesc != NULL && queryDesc->estate != NULL &&
-		queryDesc->estate->es_use_parallel_mode)
+	if (!is_worker && queryDesc != NULL && queryDesc->plannedstmt != NULL &&
+		queryDesc->plannedstmt->parallelModeNeeded)
 	{
 		prev_worker_flag = pgsc_set_worker_track(track_this);
 		set_worker_flag = true;

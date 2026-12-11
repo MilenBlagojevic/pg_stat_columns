@@ -152,3 +152,45 @@ if [ "$ACTUAL_CAP" != "$EXPECTED_CAP" ]; then
     exit 1
 fi
 echo "Capacity & DROP recovery test PASSED"
+
+echo "=== Testing pg_stat_columns.save = off across restart ==="
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+ALTER SYSTEM SET pg_stat_columns.save = off;
+SELECT pg_reload_conf();
+SELECT pg_sleep(0.2);
+SQL
+"$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" restart >/dev/null
+SAVE_OFF_CNT=$("$PG_BIN/psql" -At -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 -c "SELECT entry_count FROM pg_stat_columns_info();")
+if [ "$SAVE_OFF_CNT" != "0" ]; then
+    echo "FAIL: expected entry_count = 0 with save = off, got $SAVE_OFF_CNT"
+    exit 1
+fi
+echo "save = off test PASSED"
+
+echo "=== Testing 1-step safe uninstall (core pgstat.stat untouched) ==="
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+ALTER SYSTEM SET pg_stat_columns.save = on;
+SELECT pg_reload_conf();
+SELECT pg_sleep(0.2);
+CREATE TABLE uninst_test (id int, val text);
+INSERT INTO uninst_test SELECT g, 'x' FROM generate_series(1, 50) AS g;
+SELECT pg_stat_force_next_flush();
+SQL
+"$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" stop -m fast >/dev/null
+# Remove pg_stat_columns from shared_preload_libraries WITHOUT resetting stats
+grep -v '^shared_preload_libraries' "$TEST_ROOT/data/postgresql.conf" > "$TEST_ROOT/data/postgresql.conf.tmp"
+mv "$TEST_ROOT/data/postgresql.conf.tmp" "$TEST_ROOT/data/postgresql.conf"
+: > "$TEST_ROOT/pg.log"
+"$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" start >/dev/null
+BUILT_IN_INS=$("$PG_BIN/psql" -At -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 -c "SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname = 'uninst_test';")
+if [ "$BUILT_IN_INS" != "50" ]; then
+    echo "FAIL: built-in pg_stat_user_tables.n_tup_ins was lost after uninstall! expected 50, got $BUILT_IN_INS"
+    cat "$TEST_ROOT/pg.log"
+    exit 1
+fi
+if grep -q "could not find information of kind" "$TEST_ROOT/pg.log"; then
+    echo "FAIL: pgstat.stat warning found in server log after uninstall!"
+    cat "$TEST_ROOT/pg.log"
+    exit 1
+fi
+echo "Safe 1-step uninstall test PASSED"
