@@ -4,11 +4,10 @@
  *		Custom Cumulative Statistics (pgstats) backend for pg_stat_columns.
  *
  * Registers PGSTAT_KIND_COLUMNS with PostgreSQL 18+'s shared-memory
- * cumulative statistics system (with write_to_file = false so core's
- * pgstat.stat is never polluted and uninstalling the extension can never
- * reset built-in cluster statistics). Clean-restart persistence is handled
- * via a dedicated pg_stat/pg_stat_columns.stat file controlled by the
- * pg_stat_columns.save GUC.
+ * cumulative statistics system while keeping core's pgstat.stat untouched
+ * (so uninstalling the extension can never reset built-in cluster
+ * statistics). Clean-restart persistence is always handled via a dedicated
+ * pg_stat/pg_stat_columns.stat file.
  *
  *-------------------------------------------------------------------------
  */
@@ -318,102 +317,94 @@ pgsc_load_stats_if_needed(void)
 
 	PG_TRY();
 	{
-		if (!pgsc_save)
+		file = AllocateFile(PGSC_DUMP_FILE, PG_BINARY_R);
+		if (file == NULL)
 		{
-			/* Persistence disabled: discard any old dump file */
-			unlink(PGSC_DUMP_FILE);
+			if (errno != ENOENT)
+				ereport(LOG,
+						(errcode_for_file_access(),
+						 errmsg("pg_stat_columns: could not open stats file \"%s\": %m",
+								PGSC_DUMP_FILE)));
 		}
 		else
 		{
-			file = AllocateFile(PGSC_DUMP_FILE, PG_BINARY_R);
-			if (file == NULL)
+			PgscFileHeader hdr;
+			bool		ok = true;
+
+			if (fread(&hdr, sizeof(hdr), 1, file) != 1)
 			{
-				if (errno != ENOENT)
-					ereport(LOG,
-							(errcode_for_file_access(),
-							 errmsg("pg_stat_columns: could not open stats file \"%s\": %m",
-									PGSC_DUMP_FILE)));
+				ereport(LOG,
+						(errmsg("pg_stat_columns: could not read header from \"%s\", ignoring file",
+								PGSC_DUMP_FILE)));
+				ok = false;
 			}
-			else
+			else if (hdr.magic != PGSC_FILE_MAGIC ||
+					 hdr.version != PGSC_FILE_VERSION ||
+					 hdr.stats_size != sizeof(PgStat_ColumnStats))
 			{
-				PgscFileHeader hdr;
-				bool		ok = true;
+				ereport(LOG,
+						(errmsg("pg_stat_columns: incompatible stats file \"%s\", ignoring file",
+								PGSC_DUMP_FILE)));
+				ok = false;
+			}
 
-				if (fread(&hdr, sizeof(hdr), 1, file) != 1)
-				{
-					ereport(LOG,
-							(errmsg("pg_stat_columns: could not read header from \"%s\", ignoring file",
-									PGSC_DUMP_FILE)));
-					ok = false;
-				}
-				else if (hdr.magic != PGSC_FILE_MAGIC ||
-						 hdr.version != PGSC_FILE_VERSION ||
-						 hdr.stats_size != sizeof(PgStat_ColumnStats))
-				{
-					ereport(LOG,
-							(errmsg("pg_stat_columns: incompatible stats file \"%s\", ignoring file",
-									PGSC_DUMP_FILE)));
-					ok = false;
-				}
+			if (ok)
+			{
+				pg_atomic_write_u64(&pgsc_shared->skipped, hdr.skipped);
+				pg_atomic_write_u64(&pgsc_shared->stats_reset_ts,
+									(uint64) hdr.stats_reset_ts);
 
-				if (ok)
+				for (uint64 i = 0; i < hdr.nentries; i++)
 				{
-					pg_atomic_write_u64(&pgsc_shared->skipped, hdr.skipped);
-					pg_atomic_write_u64(&pgsc_shared->stats_reset_ts,
-										(uint64) hdr.stats_reset_ts);
+					PgscFileRecord rec;
+					PgStat_EntryRef *sr;
+					PgStatShared_Column *shstat;
+					bool		created = false;
 
-					for (uint64 i = 0; i < hdr.nentries; i++)
+					if (fread(&rec, sizeof(rec), 1, file) != 1)
 					{
-						PgscFileRecord rec;
-						PgStat_EntryRef *sr;
-						PgStatShared_Column *shstat;
-						bool		created = false;
+						ereport(LOG,
+								(errmsg("pg_stat_columns: truncated stats file \"%s\" after " UINT64_FORMAT " entries",
+										PGSC_DUMP_FILE, loaded)));
+						break;
+					}
 
-						if (fread(&rec, sizeof(rec), 1, file) != 1)
-						{
-							ereport(LOG,
-									(errmsg("pg_stat_columns: truncated stats file \"%s\" after " UINT64_FORMAT " entries",
-											PGSC_DUMP_FILE, loaded)));
-							break;
-						}
+					if (loaded >= (uint64) pgsc_max)
+						break;
 
-						if (loaded >= (uint64) pgsc_max)
-							break;
+					if (!OidIsValid(rec.dboid) ||
+						!OidIsValid(pgsc_unpack_relid(rec.objid)) ||
+						pgsc_unpack_attnum(rec.objid) <= 0)
+						continue;
 
-						if (!OidIsValid(rec.dboid) ||
-							!OidIsValid(pgsc_unpack_relid(rec.objid)) ||
-							pgsc_unpack_attnum(rec.objid) <= 0)
-							continue;
+					sr = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS,
+											  rec.dboid, rec.objid,
+											  true, &created);
+					if (sr != NULL)
+					{
+						pgstat_lock_entry(sr, false);
+						shstat = (PgStatShared_Column *) sr->shared_stats;
+						shstat->stats = rec.stats;
+						pgstat_unlock_entry(sr);
 
-						sr = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS,
-												  rec.dboid, rec.objid,
-												  true, &created);
-						if (sr != NULL)
-						{
-							pgstat_lock_entry(sr, false);
-							shstat = (PgStatShared_Column *) sr->shared_stats;
-							shstat->stats = rec.stats;
-							pgstat_unlock_entry(sr);
-
-							if (created)
-								loaded++;
-						}
+						if (created)
+							loaded++;
 					}
 				}
-
-				FreeFile(file);
-				file = NULL;
-
-				/*
-				 * Remove the dump file after reading (matching core pgstat) so
-				 * an unclean crash cannot reload stale pre-crash counters.
-				 */
-				if (unlink(PGSC_DUMP_FILE) != 0 && errno != ENOENT)
-					ereport(LOG,
-							(errcode_for_file_access(),
-							 errmsg("pg_stat_columns: could not unlink \"%s\": %m",
-									PGSC_DUMP_FILE)));
 			}
+
+			FreeFile(file);
+			file = NULL;
+
+			/*
+			 * Remove the dump file after reading (matching core pgstat) so
+			 * an unclean crash cannot reload stale pre-crash counters.
+			 */
+			if (unlink(PGSC_DUMP_FILE) != 0 && errno != ENOENT)
+				ereport(LOG,
+						(errcode_for_file_access(),
+						 errmsg("pg_stat_columns: could not unlink \"%s\": %m",
+								PGSC_DUMP_FILE)));
 		}
 
 #if PG_VERSION_NUM < 190000
@@ -455,12 +446,6 @@ pgsc_shutdown_save(int code, Datum arg)
 	/* Do not persist on abnormal / crash exit */
 	if (code != 0)
 		return;
-
-	if (!pgsc_save)
-	{
-		unlink(PGSC_DUMP_FILE);
-		return;
-	}
 
 	/*
 	 * pgstat_initialize() registers pgstat_shutdown_hook AFTER init_backend_cb,

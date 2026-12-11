@@ -153,25 +153,8 @@ if [ "$ACTUAL_CAP" != "$EXPECTED_CAP" ]; then
 fi
 echo "Capacity & DROP recovery test PASSED"
 
-echo "=== Testing pg_stat_columns.save = off across restart ==="
-"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
-ALTER SYSTEM SET pg_stat_columns.save = off;
-SELECT pg_reload_conf();
-SELECT pg_sleep(0.2);
-SQL
-"$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/pg.log" restart >/dev/null
-SAVE_OFF_CNT=$("$PG_BIN/psql" -At -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 -c "SELECT entry_count FROM pg_stat_columns_info();")
-if [ "$SAVE_OFF_CNT" != "0" ]; then
-    echo "FAIL: expected entry_count = 0 with save = off, got $SAVE_OFF_CNT"
-    exit 1
-fi
-echo "save = off test PASSED"
-
 echo "=== Testing 1-step safe uninstall (core pgstat.stat untouched) ==="
 "$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
-ALTER SYSTEM SET pg_stat_columns.save = on;
-SELECT pg_reload_conf();
-SELECT pg_sleep(0.2);
 CREATE TABLE uninst_test (id int, val text);
 INSERT INTO uninst_test SELECT g, 'x' FROM generate_series(1, 50) AS g;
 SELECT pg_stat_force_next_flush();

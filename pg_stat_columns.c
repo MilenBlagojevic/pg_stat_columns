@@ -65,7 +65,6 @@ int			pgsc_track = PGSC_TRACK_TOP;
 bool		pgsc_track_catalogs = false;
 bool		pgsc_track_timestamps = true;
 bool		pgsc_track_defaults = true;
-bool		pgsc_save = true;
 
 static const struct config_enum_entry track_options[] = {
 	{"none", PGSC_TRACK_NONE, false},
@@ -309,17 +308,6 @@ _PG_init(void)
 							 &pgsc_track_defaults,
 							 true,
 							 PGC_SUSET,
-							 0,
-							 NULL,
-							 NULL,
-							 NULL);
-
-	DefineCustomBoolVariable("pg_stat_columns.save",
-							 "Save column statistics across server shutdowns to pg_stat/pg_stat_columns.stat.",
-							 NULL,
-							 &pgsc_save,
-							 true,
-							 PGC_SIGHUP,
 							 0,
 							 NULL,
 							 NULL,

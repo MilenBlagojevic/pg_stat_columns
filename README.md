@@ -4,7 +4,7 @@ A PostgreSQL 18+ C extension that tracks per-column `SELECT`, `INSERT`, and `UPD
 
 ## How It Works
 
-* **Native `pgstats` integration:** Registers a variable-numbered custom stats kind (`PGSTAT_KIND_COLUMNS`) with PostgreSQL 18+'s built-in `dshash`-backed cumulative statistics subsystem (`pgstat_register_kind`), including backend-local pending accumulation (`flush_pending_cb`). Clean-restart persistence uses a dedicated `$PGDATA/pg_stat/pg_stat_columns.stat` file (`write_to_file = false`, controlled by `pg_stat_columns.save`) so PostgreSQL's core `pgstat.stat` is never touched.
+* **Native `pgstats` integration:** Registers a variable-numbered custom stats kind (`PGSTAT_KIND_COLUMNS`) with PostgreSQL 18+'s built-in `dshash`-backed cumulative statistics subsystem (`pgstat_register_kind`), including backend-local pending accumulation (`flush_pending_cb`). Clean-restart persistence always uses a dedicated `$PGDATA/pg_stat/pg_stat_columns.stat` file so PostgreSQL's core `pgstat.stat` is never touched.
 * **Collision-free 64-bit key:** Packs `(Oid relid, AttrNumber attnum)` directly into PostgreSQL 18+'s `uint64 PgStat_HashKey.objid` alongside `MyDatabaseId`.
 * **Accurate executor instrumentation:**
   * `ExecutorRun_hook` reads `rte->relkind` and already-open `estate->es_relations[]`, snapshots live per-table + index + unpruned leaf-partition (`PlannedStmt->appendRelations` filtered by `EState->es_unpruned_relids`) counters via `pgstat_fetch_pending_entry()`, merges multiple aliases of the same table (self-joins) into one slot, and records statement counts, row counts, and statement-start timestamps in one pass.
@@ -37,7 +37,7 @@ CREATE EXTENSION pg_stat_columns;
 
 ## Uninstalling
 
-Because `pg_stat_columns` sets `write_to_file = false` and stores its own persistence file at `$PGDATA/pg_stat/pg_stat_columns.stat`, PostgreSQL's core `pgstat.stat` never contains `pg_stat_columns` entries. Uninstalling is a single restart and never resets built-in cluster statistics (`pg_stat_user_tables`, etc.):
+Because `pg_stat_columns` always stores its persistence file separately at `$PGDATA/pg_stat/pg_stat_columns.stat`, PostgreSQL's core `pgstat.stat` never contains `pg_stat_columns` entries. Uninstalling is a single restart and never resets built-in cluster statistics (`pg_stat_user_tables`, etc.):
 
 1. Drop the SQL objects in each database where the extension was created:
    ```sql
@@ -48,7 +48,7 @@ Because `pg_stat_columns` sets `write_to_file = false` and stores its own persis
 
 ## Running Tests & Benchmarks
 
-* **Regression, persistence & uninstall tests** (`pg_regress` against `expected/pg_stat_columns.out` + clean-restart persistence, capacity/`DROP` recovery, `save = off`, and 1-step safe-uninstall checks in a temporary PG 18+ cluster, no global install required):
+* **Regression, persistence & uninstall tests** (`pg_regress` against `expected/pg_stat_columns.out` + clean-restart persistence, capacity/`DROP` recovery, and 1-step safe-uninstall checks in a temporary PG 18+ cluster, no global install required):
   ```bash
   ./run_tests.sh
   # Or target a specific PostgreSQL version (e.g. PG 18):
@@ -93,7 +93,7 @@ Measured sequentially on **Rocky Linux 9.9 (8 vCPUs, 16 GB RAM, ARM64)** with `p
   * `pg_stat_columns.max = 100000`: **~20 MB** max shared memory.
   * `pg_stat_columns.max` is a **soft, cluster-wide** limit (concurrent backends can slightly race past it, and entries across all databases count toward it). Once reached, existing entries keep updating while untracked keys are cached locally as skipped (avoiding repeated shared `dshash` locks) and counted in `pg_stat_columns_info().skipped`.
 * **Per-backend local memory:** ~120 bytes per distinct column touched by that backend (`PgStat_EntryRef` + 72-byte `PgStat_ColumnPending`; pending allocations are freed automatically after each flush), plus a 4 KB local skipped-key cache.
-* **On-disk stats file (`pg_stat/pg_stat_columns.stat`):** ~88 bytes per tracked column (~0.9 MB per 10,000 columns), persisted on clean shutdown when `pg_stat_columns.save = on` and unlinked on startup (discarded on crash recovery, matching core `pgstat.stat` semantics).
+* **On-disk stats file (`pg_stat/pg_stat_columns.stat`):** ~88 bytes per tracked column (~0.9 MB per 10,000 columns), persisted on clean shutdown and unlinked on startup (discarded on crash recovery, matching core `pgstat.stat` semantics).
 * **Lock contention:**
   * **Query execution:** Zero shared-memory locks in steady state (updates hit backend-local `pgStatEntryRefHash`).
   * **Stats flush:** Per-entry `LWLock` acquired only during periodic `pgstat_report_stat()` flushes (~500 ms interval at transaction end), using `nowait = true` on the first pass so contended entries never stall backends.
@@ -108,7 +108,7 @@ Measured sequentially on **Rocky Linux 9.9 (8 vCPUs, 16 GB RAM, ARM64)** with `p
   * `last_select`, `last_insert`, `last_update`
 * **`pg_stat_columns_all`** — Cluster-wide view across all databases (requires `pg_read_all_stats`).
 * **`pg_stat_columns_reset(dbid oid DEFAULT NULL, relid oid DEFAULT NULL, attnum int2 DEFAULT NULL)`** — Drops all entries across the cluster when called with all `NULL`s (also resetting `skipped` and updating `stats_reset` in `pg_stat_columns_info()`), or drops entries matching the supplied filters. When `relid` or `attnum` is supplied without `dbid`, `dbid` defaults to the current database (`MyDatabaseId`) to prevent accidental cross-database drops.
-* **`pg_stat_columns_info()`** — Returns `(entry_count, max_entries, skipped, stats_reset, stats_kind)`. *(Persists `skipped` and `stats_reset` alongside column stats across clean restarts in `pg_stat/pg_stat_columns.stat` when `pg_stat_columns.save = on`.)*
+* **`pg_stat_columns_info()`** — Returns `(entry_count, max_entries, skipped, stats_reset, stats_kind)`. *(Persists `skipped` and `stats_reset` alongside column stats across clean restarts in `pg_stat/pg_stat_columns.stat`.)*
 
 *(Note: Queries targeting a partitioned table record column stats on the parent table, since PostgreSQL attaches `RTEPermissionInfo` to the parent rather than individual child partitions. Filtering `AND NOT c.relispartition` avoids listing child partitions with `0` counts.)*
 
@@ -121,7 +121,6 @@ Measured sequentially on **Rocky Linux 9.9 (8 vCPUs, 16 GB RAM, ARM64)** with `p
 | `pg_stat_columns.track_catalogs` | `superuser` | `off` | Include system catalog tables (`relid < FirstNormalObjectId`). |
 | `pg_stat_columns.track_timestamps` | `superuser` | `on` | Track `last_select`, `last_insert`, and `last_update` timestamps (uses `GetCurrentStatementStartTimestamp()`). |
 | `pg_stat_columns.track_defaults` | `superuser` | `on` | On `INSERT` and `COPY FROM`, also credit columns populated via `DEFAULT` (including `serial`/`bigserial`), `IDENTITY`, or `GENERATED ... STORED` (excludes `VIRTUAL` generated columns). |
-| `pg_stat_columns.save` | `sighup` | `on` | Save column stats (along with `skipped` and `stats_reset`) to `$PGDATA/pg_stat/pg_stat_columns.stat` across clean server shutdowns. |
 
 ## Notes & Limitations
 
