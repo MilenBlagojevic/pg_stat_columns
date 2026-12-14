@@ -750,6 +750,171 @@ RESET ROLE;
 DROP ROLE pgsc_unpriv;
 
 DROP TABLE rst_a, rst_b;
+
+-- =========================================================================
+-- 19. GUC coverage: track_catalogs, track_timestamps, and track_defaults
+-- =========================================================================
+
+-- 19a. pg_stat_columns.track_catalogs (off vs on, per-DB & shared catalogs)
+SELECT pg_stat_columns_reset();
+SET pg_stat_columns.track_catalogs = off;
+SELECT relname FROM pg_catalog.pg_class WHERE oid = 'pg_catalog.pg_class'::regclass;
+SELECT datname FROM pg_catalog.pg_database WHERE datname = 'postgres';
+SELECT pg_stat_force_next_flush();
+SELECT schemaname, relname, attname, select_count
+FROM pg_stat_columns
+WHERE schemaname = 'pg_catalog'
+ORDER BY relname, attnum;
+
+SET pg_stat_columns.track_catalogs = on;
+SELECT relname FROM pg_catalog.pg_class WHERE oid = 'pg_catalog.pg_class'::regclass;
+SELECT datname FROM pg_catalog.pg_database WHERE datname = 'postgres';
+RESET pg_stat_columns.track_catalogs;
+SELECT pg_stat_force_next_flush();
+SELECT schemaname, relname, attname, select_count, select_rows > 0 AS has_rows
+FROM pg_stat_columns
+WHERE schemaname = 'pg_catalog'
+ORDER BY relname, attnum;
+
+-- 19b. pg_stat_columns.track_timestamps (off vs on for SELECT/INSERT/UPDATE/COPY,
+--      plus preserving existing timestamps when toggled back off)
+SELECT pg_stat_columns_reset();
+CREATE TABLE guc_ts_tbl (id int PRIMARY KEY, v text);
+
+SET pg_stat_columns.track_timestamps = off;
+INSERT INTO guc_ts_tbl VALUES (1, 'a');
+SELECT v FROM guc_ts_tbl WHERE id = 1;
+UPDATE guc_ts_tbl SET v = 'b' WHERE id = 1;
+COPY guc_ts_tbl (id, v) FROM STDIN;
+2	c
+\.
+COPY guc_ts_tbl (id, v) TO STDOUT;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, insert_count, update_count,
+       last_select IS NOT NULL AS has_sel_ts,
+       last_insert IS NOT NULL AS has_ins_ts,
+       last_update IS NOT NULL AS has_upd_ts
+FROM pg_stat_columns
+WHERE relname = 'guc_ts_tbl'
+ORDER BY attnum;
+
+SET pg_stat_columns.track_timestamps = on;
+INSERT INTO guc_ts_tbl VALUES (3, 'd');
+SELECT v FROM guc_ts_tbl WHERE id = 3;
+UPDATE guc_ts_tbl SET v = 'e' WHERE id = 3;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, insert_count, update_count,
+       last_select IS NOT NULL AS has_sel_ts,
+       last_insert IS NOT NULL AS has_ins_ts,
+       last_update IS NOT NULL AS has_upd_ts
+FROM pg_stat_columns
+WHERE relname = 'guc_ts_tbl'
+ORDER BY attnum;
+
+-- COPY FROM / COPY TO timestamps with track_timestamps = on
+SELECT pg_stat_columns_reset();
+COPY guc_ts_tbl (id, v) FROM STDIN;
+4	f
+\.
+COPY guc_ts_tbl (id, v) TO STDOUT;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count, insert_count,
+       last_select IS NOT NULL AS has_sel_ts,
+       last_insert IS NOT NULL AS has_ins_ts
+FROM pg_stat_columns
+WHERE relname = 'guc_ts_tbl'
+ORDER BY attnum;
+
+-- Turning track_timestamps = off preserves already-recorded timestamps
+SET pg_stat_columns.track_timestamps = off;
+SELECT v FROM guc_ts_tbl WHERE id = 4;
+RESET pg_stat_columns.track_timestamps;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, select_count,
+       last_select IS NOT NULL AS has_sel_ts
+FROM pg_stat_columns
+WHERE relname = 'guc_ts_tbl'
+ORDER BY attnum;
+
+DROP TABLE guc_ts_tbl;
+
+-- 19c. pg_stat_columns.track_defaults (off vs on for DEFAULT VALUES,
+--      ON CONFLICT DO UPDATE, explicit COPY FROM, and unqualified COPY FROM)
+CREATE TABLE guc_def_tbl (
+    id bigserial PRIMARY KEY,
+    ident_col int GENERATED ALWAYS AS IDENTITY,
+    name text,
+    tag text DEFAULT 'def_tag',
+    name_upper text GENERATED ALWAYS AS (upper(name)) STORED,
+    name_lower text GENERATED ALWAYS AS (lower(name)) VIRTUAL,
+    opt_null text
+);
+
+-- track_defaults = off
+SELECT pg_stat_columns_reset();
+SET pg_stat_columns.track_defaults = off;
+INSERT INTO guc_def_tbl DEFAULT VALUES;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'guc_def_tbl'
+ORDER BY attnum;
+
+INSERT INTO guc_def_tbl (name) VALUES ('alice');
+INSERT INTO guc_def_tbl (id, name) VALUES (1, 'alice_upd'), (50, 'bob')
+ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;
+COPY guc_def_tbl (name) FROM STDIN;
+carol
+dave
+\.
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'guc_def_tbl'
+ORDER BY attnum;
+
+-- Unqualified COPY FROM with track_defaults = off skips GENERATED STORED too
+SELECT pg_stat_columns_reset();
+COPY guc_def_tbl FROM STDIN;
+100	100	eve	t1	opt1
+\.
+RESET pg_stat_columns.track_defaults;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'guc_def_tbl'
+ORDER BY attnum;
+
+-- track_defaults = on (same operations credit defaults, identity, and STORED)
+SELECT pg_stat_columns_reset();
+SET pg_stat_columns.track_defaults = on;
+INSERT INTO guc_def_tbl DEFAULT VALUES;
+INSERT INTO guc_def_tbl (id, name) VALUES (50, 'bob_upd'), (60, 'frank')
+ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;
+COPY guc_def_tbl (name) FROM STDIN;
+grace
+heidi
+\.
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows, update_count, update_rows
+FROM pg_stat_columns
+WHERE relname = 'guc_def_tbl'
+ORDER BY attnum;
+
+-- Unqualified COPY FROM with track_defaults = on credits GENERATED STORED (not VIRTUAL)
+SELECT pg_stat_columns_reset();
+COPY guc_def_tbl FROM STDIN;
+200	200	ivan	t2	opt2
+\.
+RESET pg_stat_columns.track_defaults;
+SELECT pg_stat_force_next_flush();
+SELECT relname, attname, insert_count, insert_rows
+FROM pg_stat_columns
+WHERE relname = 'guc_def_tbl'
+ORDER BY attnum;
+
+DROP TABLE guc_def_tbl;
+
 SELECT pg_stat_force_next_flush();
 SELECT entry_count, skipped FROM pg_stat_columns_info();
 DROP EXTENSION pg_stat_columns;

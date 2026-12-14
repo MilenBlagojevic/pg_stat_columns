@@ -45,9 +45,7 @@
 #include "nodes/plannodes.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
-#include "utils/builtins.h"
 #include "utils/guc.h"
-#include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
@@ -61,10 +59,10 @@ PG_MODULE_MAGIC_EXT(
 
 /* GUCs */
 int			pgsc_max = 10000;
-int			pgsc_track = PGSC_TRACK_TOP;
-bool		pgsc_track_catalogs = false;
-bool		pgsc_track_timestamps = true;
-bool		pgsc_track_defaults = true;
+static int	pgsc_track = PGSC_TRACK_TOP;
+static bool pgsc_track_catalogs = false;
+static bool pgsc_track_timestamps = true;
+static bool pgsc_track_defaults = true;
 
 static const struct config_enum_entry track_options[] = {
 	{"none", PGSC_TRACK_NONE, false},

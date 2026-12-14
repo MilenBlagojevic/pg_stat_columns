@@ -301,9 +301,6 @@ pgsc_load_stats_if_needed(void)
 	if (pgsc_shared == NULL || pgStatLocal.shared_hash == NULL)
 		return;
 
-	if (pg_atomic_read_u32(&pgsc_shared->load_state) == 2)
-		return;
-
 	if (!pg_atomic_compare_exchange_u32(&pgsc_shared->load_state, &expected, 1))
 	{
 		/* Another process is currently loading; wait for it to finish */
@@ -820,24 +817,6 @@ pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
 
 		pgstat_lock_entry(entry_ref, false);
 		shstat = (PgStatShared_Column *) entry_ref->shared_stats;
-		if (sel_stmts > 0)
-		{
-			shstat->stats.select_count += sel_stmts;
-			if (now > shstat->stats.last_select)
-				shstat->stats.last_select = now;
-		}
-		if (ins_stmts > 0)
-		{
-			shstat->stats.insert_count += ins_stmts;
-			if (now > shstat->stats.last_insert)
-				shstat->stats.last_insert = now;
-		}
-		if (upd_stmts > 0)
-		{
-			shstat->stats.update_count += upd_stmts;
-			if (now > shstat->stats.last_update)
-				shstat->stats.last_update = now;
-		}
 		if (sel_rows > 0)
 			shstat->stats.select_rows += sel_rows;
 		if (ins_rows > 0)

@@ -48,7 +48,7 @@ Because `pg_stat_columns` always stores its persistence file separately at `$PGD
 
 ## Running Tests & Benchmarks
 
-* **Regression, persistence & uninstall tests** (`pg_regress` against `expected/pg_stat_columns.out` + clean-restart persistence, capacity/`DROP` recovery, and 1-step safe-uninstall checks in a temporary PG 18+ cluster, no global install required):
+* **Regression, streaming replica, persistence & uninstall tests** (`pg_regress` against `expected/pg_stat_columns.out` on primary and `expected/pg_stat_columns_replica.out` on a hot-standby streaming replica, plus clean-restart persistence on both primary and replica, capacity/`DROP` recovery, and 1-step safe-uninstall checks in a temporary PG 18+ cluster, no global install required):
   ```bash
   ./run_tests.sh
   # Or target a specific PostgreSQL version (e.g. PG 18):
@@ -56,35 +56,31 @@ Because `pg_stat_columns` always stores its persistence file separately at `$PGD
   ```
 * **Benchmarks:**
   ```bash
-  CLIENTS=8 DURATION=60 ./bench.sh       # select-only, tpcb-like, 30-col wide, 2x30-col JOIN, 5x30-col JOIN
+  CLIENTS=8 DURATION=600 ./bench.sh      # tpcb-like, wide 30-col, 5x10-col JOIN
   CLIENTS=8 ./bench_join.sh              # multi-round 2x30-col JOIN (60 cols/query)
   ```
 
-## Benchmarks (8 Clients, 60s per Workload)
+## Benchmarks (8 Clients, 10 Minutes per Workload)
 
-Measured sequentially on **Rocky Linux 9.9 (8 vCPUs, 16 GB RAM, ARM64)** with `pgbench -M prepared -c 8 -j 8 -T 60`, using a **fresh cluster and 5-second per-workload warmup** for every run (`synchronous_commit = off`, `autovacuum = off` to isolate CPU overhead; all tracked column counts verified exact with `skipped = 0`):
+Measured sequentially on **Google Compute Engine `n2-standard-8` (8 vCPUs Intel Xeon @ 2.80 GHz, 32 GB RAM, `x86_64`, Rocky Linux 9.9)** with `pgbench -M prepared -c 8 -j 8 -T 600`, using a **fresh cluster and 15-second per-workload warmup** for every run (`scale=20`, `shared_buffers=1GB`, `synchronous_commit=off`, `full_page_writes=off`, `autovacuum=on`, `max_wal_size=4GB`, `checkpoint_timeout=5min`; all tracked column counts verified exact with `skipped = 0` and `0` errors):
 
-### PostgreSQL 19.0 (PGDG)
+### PostgreSQL 19.0 (PGDG, `x86_64`)
 
-| Workload | Columns / query | Vanilla PG 19.0 | With `pg_stat_columns` 0.9 | Delta |
-| --- | ---: | ---: | ---: | ---: |
-| `select-only` (`pgbench -S`) | 2 (1 table) | 979,919 tps | 955,631 tps | **-2.48%** |
-| `tpcb-like` (1 SELECT + 3 UPDATE + 1 INSERT) | 4 tables | 27,265 tps | 26,508 tps | **-2.78%** |
-| `wide 30-col` (`SELECT *` PK lookup) | 30 (1 table) | 758,061 tps | 735,678 tps | **-2.95%** |
-| `2×30-col JOIN` (`SELECT *` PK join) | 60 (2 tables) | 438,251 tps | 405,310 tps | **-7.52%** |
-| `5×30-col JOIN` (`SELECT *` PK join) | 150 (5 tables) | 155,446 tps | 135,953 tps | **-12.54%** |
+| Workload | Columns / query | Vanilla PG 19.0 | With `pg_stat_columns` 0.9 | Latency (Vanilla → Ext) | Delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tpcb-like` (1 SELECT + 3 UPDATE + 1 INSERT) | 11 (4 tables) | 31,594 tps | 31,792 tps | 0.253 → 0.251 ms | **+0.63%** *(noise)* |
+| `wide 30-col` (`SELECT *` PK lookup) | 30 (1 table) | 231,792 tps | 218,706 tps | 0.034 → 0.036 ms | **-5.65%** |
+| `5×10-col JOIN` (`SELECT *` PK join) | 50 (5 tables) | 97,449 tps | 92,377 tps | 0.082 → 0.086 ms | **-5.20%** |
 
-### PostgreSQL 18.7 (PGDG)
+### PostgreSQL 18.7 (PGDG, `x86_64`)
 
-| Workload | Columns / query | Vanilla PG 18.7 | With `pg_stat_columns` 0.9 | Delta |
-| --- | ---: | ---: | ---: | ---: |
-| `select-only` (`pgbench -S`) | 2 (1 table) | 969,704 tps | 941,889 tps | **-2.87%** |
-| `tpcb-like` (1 SELECT + 3 UPDATE + 1 INSERT) | 4 tables | 27,313 tps | 27,210 tps | **-0.38%** |
-| `wide 30-col` (`SELECT *` PK lookup) | 30 (1 table) | 771,058 tps | 713,751 tps | **-7.43%** |
-| `2×30-col JOIN` (`SELECT *` PK join) | 60 (2 tables) | 415,917 tps | 385,722 tps | **-7.26%** |
-| `5×30-col JOIN` (`SELECT *` PK join) | 150 (5 tables) | 144,813 tps | 139,789 tps | **-3.47%** |
+| Workload | Columns / query | Vanilla PG 18.7 | With `pg_stat_columns` 0.9 | Latency (Vanilla → Ext) | Delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tpcb-like` (1 SELECT + 3 UPDATE + 1 INSERT) | 11 (4 tables) | 31,920 tps | 31,515 tps | 0.250 → 0.254 ms | **-1.27%** |
+| `wide 30-col` (`SELECT *` PK lookup) | 30 (1 table) | 236,282 tps | 221,383 tps | 0.034 → 0.036 ms | **-6.31%** |
+| `5×10-col JOIN` (`SELECT *` PK join) | 50 (5 tables) | 98,532 tps | 93,140 tps | 0.081 → 0.086 ms | **-5.47%** |
 
-*Overhead scales with `(queries/sec × columns touched per query)`, not rows modified per statement, because updates accumulate in backend-local pending memory and flush asynchronously to PostgreSQL's `pgstats` shared hash. On realistic read/write OLTP (`tpcb-like`), overhead stays under ~3% (-2.78% on PG 19.0, -0.38% on PG 18.7); even under extreme in-memory prepared `SELECT *` microbenchmarks driving **~20–24 million column updates/sec** across 8 cores, overhead stays in the ~2.5–12.5% range with zero lock-contention stalls.*
+*Overhead scales with `(queries/sec × columns touched per query)`, not rows modified per statement, because updates accumulate in backend-local pending memory and flush asynchronously to PostgreSQL's `pgstats` shared hash. Over sustained 10-minute runs, read/write OLTP (`tpcb-like` with `autovacuum = on`) shows negligible overhead (~0% to -1.27%, within normal checkpoint/autovacuum variance). Even under extreme in-memory prepared `SELECT *` microbenchmarks driving **~4.6–6.6 million column updates/sec** across 8 cores, overhead stays consistently around **~5.2–6.3%** (+2–5 µs/query) with `< 0.3%` minute-to-minute variance and zero lock-contention stalls.*
 
 ### Memory & Contention Footprint
 
