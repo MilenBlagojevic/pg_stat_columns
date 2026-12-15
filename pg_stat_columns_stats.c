@@ -16,10 +16,12 @@
 #include <unistd.h>
 
 #include "access/parallel.h"
+#include "access/sysattr.h"
 #include "access/xact.h"
 #include "lib/dshash.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
+#include "port/pg_bitutils.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
@@ -98,6 +100,49 @@ static PgscSharedState *pgsc_shared = NULL;
 static bool pgsc_xact_had_drops = false;
 
 /*
+ * Backend-local direct-mapped coalescing cache keyed by (dboid, relid, op,
+ * column bitmap). Repeated queries touching the same columns coalesce in O(1)
+ * without touching pgStatEntryRefHash, pgstat atomics, or per-column loops.
+ *
+ * Flushed into pgstats shared memory via PgStat_KindInfo.flush_static_cb
+ * (triggered by pgstat_report_fixed = true during pgstat_report_stat(),
+ * pg_stat_force_next_flush(), and backend exit), on hash-bucket eviction,
+ * and before transactional DROP handling.
+ *
+ * Invariant: pgsc_local_cache[idx].nwords != 0 iff idx appears exactly once
+ * in pgsc_dirty_list[0 .. pgsc_dirty_count - 1].
+ */
+#define PGSC_LOCAL_WORDS		4	/* 256 bits on 64-bit (attnums up to ~248) */
+#define PGSC_LOCAL_CACHE_SIZE	256
+#define PGSC_LOCAL_CACHE_MASK	(PGSC_LOCAL_CACHE_SIZE - 1)
+#define PGSC_WHOLE_ROW_BIT		(InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber)
+#define PGSC_WHOLE_ROW_MASK		(((bitmapword) 1) << PGSC_WHOLE_ROW_BIT)
+#define PGSC_FIRST_USER_BIT		(1 - FirstLowInvalidHeapAttributeNumber)
+#define PGSC_USER_WORD0_MASK	(~((((bitmapword) 1) << PGSC_FIRST_USER_BIT) - 1))
+
+StaticAssertDecl(PGSC_FIRST_USER_BIT > 0 && PGSC_FIRST_USER_BIT < BITS_PER_BITMAPWORD,
+				 "user column start bit must fit in bitmapword 0");
+StaticAssertDecl(PGSC_LOCAL_CACHE_SIZE <= 256,
+				 "pgsc_dirty_list stores uint8 slot indices");
+
+typedef struct PgscLocalSlot
+{
+	Oid			dboid;
+	Oid			relid;
+	uint8		op;				/* PgscSingleOp */
+	uint8		nwords;			/* 1..PGSC_LOCAL_WORDS (0 = empty) */
+	uint16		pad;
+	bitmapword	words[PGSC_LOCAL_WORDS];
+	int64		stmts;
+	int64		rows;
+	TimestampTz last_ts;
+} PgscLocalSlot;
+
+static PgscLocalSlot pgsc_local_cache[PGSC_LOCAL_CACHE_SIZE];
+static uint8 pgsc_dirty_list[PGSC_LOCAL_CACHE_SIZE];
+static int	pgsc_dirty_count = 0;
+
+/*
  * Backend-local direct-mapped cache of keys known to be skipped while
  * pg_stat_columns.max is full. Invalidated whenever reset_epoch changes
  * or entry_count drops below pgsc_max.
@@ -116,7 +161,10 @@ static uint64 pgsc_skip_cache_epoch = 0;
 static bool pgsc_skip_cache_dirty = false;
 
 static void pgsc_init_backend_cb(void);
-static bool pgsc_flush_pending_cb(PgStat_EntryRef *sr, bool nowait);
+static bool pgsc_flush_static_cb(bool nowait);
+static bool pgsc_flush_local_cache(bool nowait);
+static void pgsc_discard_local_matching(Oid dboid, Oid relid, AttrNumber attnum,
+										bool has_db, bool has_rel, bool has_att);
 static bool pgsc_match_drop_cb(PgStatShared_HashEntry *entry, Datum data);
 static void pgsc_xact_callback(XactEvent event, void *arg);
 static void pgsc_load_stats_if_needed(void);
@@ -150,9 +198,14 @@ static const PgStat_KindInfo pgsc_stats_kind_info = {
 	.shared_size = sizeof(PgStatShared_Column),
 	.shared_data_off = offsetof(PgStatShared_Column, stats),
 	.shared_data_len = sizeof(((PgStatShared_Column *) 0)->stats),
-	.pending_size = sizeof(PgStat_ColumnPending),
+	/*
+	 * Use pending_size = 0 with flush_static_cb so per-backend stats coalesce
+	 * in pgsc_local_cache instead of allocating per-column PgStat_EntryRef
+	 * pending structs or probing pgStatEntryRefHash on every query.
+	 */
+	.pending_size = 0,
 	.init_backend_cb = pgsc_init_backend_cb,
-	.flush_pending_cb = pgsc_flush_pending_cb,
+	.flush_static_cb = pgsc_flush_static_cb,
 };
 
 static Size
@@ -464,6 +517,10 @@ pgsc_shutdown_save(int code, Datum arg)
 	/* Ensure any restored entries are loaded even across idle restarts */
 	pgsc_ensure_loaded();
 
+	/* Flush any remaining backend-local buffered entries (e.g. standalone mode) */
+	if (pgsc_dirty_count > 0)
+		(void) pgsc_flush_local_cache(false);
+
 	if (pgsc_shared != NULL)
 	{
 		skipped = pg_atomic_read_u64(&pgsc_shared->skipped);
@@ -676,62 +733,31 @@ pgsc_register_stats_kind(void)
 #endif
 }
 
-/*
- * Flush backend-local pending column counters into shared memory.
- */
-static bool
-pgsc_flush_pending_cb(PgStat_EntryRef *sr, bool nowait)
+static inline uint32
+pgsc_local_hash(Oid dboid, Oid relid, uint8 op, bitmapword w0, uint8 nwords)
 {
-	PgStat_ColumnPending *pending = (PgStat_ColumnPending *) sr->pending;
-	PgStatShared_Column *shstat = (PgStatShared_Column *) sr->shared_stats;
+	uint64		h = ((uint64) relid * 2654435761ULL) ^
+		((uint64) dboid * 40503ULL) ^
+		((uint64) op * 11400714819323198485ULL) ^
+		((uint64) w0 * 14029467366897019727ULL) ^
+		(uint64) nwords;
 
-	if (!pgstat_lock_entry(sr, nowait))
-		return false;
-
-	shstat->stats.select_count += pending->select_count;
-	shstat->stats.insert_count += pending->insert_count;
-	shstat->stats.update_count += pending->update_count;
-	shstat->stats.select_rows += pending->select_rows;
-	shstat->stats.insert_rows += pending->insert_rows;
-	shstat->stats.update_rows += pending->update_rows;
-
-	if (pending->last_select > shstat->stats.last_select)
-		shstat->stats.last_select = pending->last_select;
-	if (pending->last_insert > shstat->stats.last_insert)
-		shstat->stats.last_insert = pending->last_insert;
-	if (pending->last_update > shstat->stats.last_update)
-		shstat->stats.last_update = pending->last_update;
-
-	pgstat_unlock_entry(sr);
-	return true;
+	return (uint32) ((h >> 32) ^ h) & PGSC_LOCAL_CACHE_MASK;
 }
 
 /*
- * Record column access/modification into the backend-local pending entry.
+ * Prepare shared/local state once per flush batch: ensure startup stats load
+ * has completed, read capacity status, and keep the local skip cache
+ * synchronized with reset_epoch.
  */
-void
-pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
-					  int64 sel_stmts, int64 ins_stmts, int64 upd_stmts,
-					  int64 sel_rows, int64 ins_rows, int64 upd_rows,
-					  TimestampTz now)
+static inline void
+pgsc_prepare_record_batch(bool *at_capacity)
 {
-	uint64		objid = pgsc_pack_objid(relid, attnum);
-	PgStat_EntryRef *entry_ref;
-	PgStat_ColumnPending *pending;
-	bool		at_capacity;
-
-	if (!OidIsValid(dboid) || !OidIsValid(relid) || attnum <= 0)
-		return;
-
-	if (sel_stmts == 0 && ins_stmts == 0 && upd_stmts == 0 &&
-		sel_rows == 0 && ins_rows == 0 && upd_rows == 0)
-		return;
-
 	pgsc_ensure_loaded();
 
-	at_capacity = (pgsc_read_entry_count_fast() >= (uint64) pgsc_max);
+	*at_capacity = (pgsc_read_entry_count_fast() >= (uint64) pgsc_max);
 
-	if (at_capacity)
+	if (*at_capacity)
 	{
 		uint64		epoch = (pgsc_shared != NULL) ?
 			pg_atomic_read_u64(&pgsc_shared->reset_epoch) : 0;
@@ -741,97 +767,42 @@ pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
 			pgsc_skip_cache_clear();
 			pgsc_skip_cache_epoch = epoch;
 		}
-		else if (pgsc_skip_cache_dirty)
-		{
-			PgscSkipSlot *s = &pgsc_skip_cache[pgsc_skip_slot_idx(dboid, objid)];
-
-			if (s->dboid == dboid && s->objid == objid)
-			{
-				if (pgsc_shared != NULL)
-					pg_atomic_fetch_add_u64(&pgsc_shared->skipped, 1);
-				return;
-			}
-		}
 	}
 	else if (pgsc_skip_cache_dirty)
 	{
 		pgsc_skip_cache_clear();
 	}
+}
 
-	/*
-	 * Single backend-local hash lookup first: if the entry is already cached
-	 * with pending storage allocated, avoid any second lookup.
-	 */
-	entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS, dboid, objid,
-									 false, NULL);
-	/*
-	 * Parallel workers send their completion ('X') message to the leader
-	 * before proc_exit() runs pgstat_shutdown_hook(). Flush worker row deltas
-	 * directly into shared memory before ExecutorRun() returns so counts are
-	 * immediately visible to the leader as soon as the parallel query ends.
-	 */
-	if (unlikely(IsParallelWorker()))
+/*
+ * Resolve (or create, subject to pg_stat_columns.max) the PgStat_EntryRef for
+ * a single column key, assuming pgsc_prepare_record_batch() has already run.
+ * When skipped due to capacity, adds skip_inc to pgsc_shared->skipped.
+ */
+static inline PgStat_EntryRef *
+pgsc_get_or_create_entry_ref(Oid dboid, uint64 objid,
+							 bool *at_capacity, uint64 skip_inc)
+{
+	PgStat_EntryRef *entry_ref;
+
+	if (unlikely(*at_capacity && pgsc_skip_cache_dirty))
 	{
-		PgStatShared_Column *shstat;
+		PgscSkipSlot *s = &pgsc_skip_cache[pgsc_skip_slot_idx(dboid, objid)];
 
-		if (entry_ref == NULL)
+		if (s->dboid == dboid && s->objid == objid)
 		{
-#if PG_VERSION_NUM >= 190000
-			if (at_capacity ||
-				pgstat_get_entry_count(PGSTAT_KIND_COLUMNS) >= (uint64) pgsc_max)
-#else
-			uint64		cur_count;
-
-			if (pgsc_shared != NULL &&
-				pg_atomic_read_u32(&pgsc_shared->entry_count_dirty) != 0)
-				cur_count = pgsc_recount_entries();
-			else
-				cur_count = pgsc_read_entry_count_fast();
-
-			if (cur_count >= (uint64) pgsc_max)
-#endif
-			{
-				pgsc_skip_cache_store(dboid, objid);
-				if (pgsc_shared != NULL)
-					pg_atomic_fetch_add_u64(&pgsc_shared->skipped, 1);
-				return;
-			}
-
-#if PG_VERSION_NUM >= 190000
-			entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS, dboid,
-											 objid, true, NULL);
-#else
-			{
-				bool		created = false;
-
-				entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS, dboid,
-												 objid, true, &created);
-				if (created && pgsc_shared != NULL)
-				{
-					pg_atomic_fetch_add_u64(&pgsc_shared->count_gen, 1);
-					pg_atomic_fetch_add_u64(&pgsc_shared->entry_count, 1);
-				}
-			}
-#endif
+			if (pgsc_shared != NULL)
+				pg_atomic_fetch_add_u64(&pgsc_shared->skipped, skip_inc);
+			return NULL;
 		}
-
-		pgstat_lock_entry(entry_ref, false);
-		shstat = (PgStatShared_Column *) entry_ref->shared_stats;
-		if (sel_rows > 0)
-			shstat->stats.select_rows += sel_rows;
-		if (ins_rows > 0)
-			shstat->stats.insert_rows += ins_rows;
-		if (upd_rows > 0)
-			shstat->stats.update_rows += upd_rows;
-		pgstat_unlock_entry(entry_ref);
-		return;
 	}
 
-	if (entry_ref == NULL)
+	entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS, dboid, objid,
+									 false, NULL);
+	if (unlikely(entry_ref == NULL))
 	{
 #if PG_VERSION_NUM >= 190000
-		/* Enforce pg_stat_columns.max before creating brand-new shared entries */
-		if (at_capacity ||
+		if (*at_capacity ||
 			pgstat_get_entry_count(PGSTAT_KIND_COLUMNS) >= (uint64) pgsc_max)
 #else
 		uint64		cur_count;
@@ -842,79 +813,555 @@ pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
 		else
 			cur_count = pgsc_read_entry_count_fast();
 
-		/* Enforce pg_stat_columns.max before creating brand-new shared entries */
 		if (cur_count >= (uint64) pgsc_max)
 #endif
 		{
+			*at_capacity = true;
 			pgsc_skip_cache_store(dboid, objid);
 			if (pgsc_shared != NULL)
-				pg_atomic_fetch_add_u64(&pgsc_shared->skipped, 1);
+				pg_atomic_fetch_add_u64(&pgsc_shared->skipped, skip_inc);
+			return NULL;
+		}
+
+#if PG_VERSION_NUM >= 190000
+		entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS, dboid,
+										 objid, true, NULL);
+#else
+		{
+			bool		created = false;
+
+			entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS, dboid,
+											 objid, true, &created);
+			if (created && pgsc_shared != NULL)
+			{
+				pg_atomic_fetch_add_u64(&pgsc_shared->count_gen, 1);
+				pg_atomic_fetch_add_u64(&pgsc_shared->entry_count, 1);
+			}
+		}
+#endif
+
+		if (pgsc_read_entry_count_fast() >= (uint64) pgsc_max)
+			*at_capacity = true;
+	}
+
+	return entry_ref;
+}
+
+static inline bool
+pgsc_merge_single_op_shared(PgStat_EntryRef *entry_ref, bool nowait,
+							uint8 op, int64 stmts, int64 rows,
+							TimestampTz last_ts)
+{
+	PgStatShared_Column *shstat;
+
+	if (!pgstat_lock_entry(entry_ref, nowait))
+		return false;
+
+	shstat = (PgStatShared_Column *) entry_ref->shared_stats;
+	if (op == PGSC_OP_SELECT)
+	{
+		if (stmts > 0)
+		{
+			shstat->stats.select_count += stmts;
+			if (last_ts > shstat->stats.last_select)
+				shstat->stats.last_select = last_ts;
+		}
+		if (rows > 0)
+			shstat->stats.select_rows += rows;
+	}
+	else if (op == PGSC_OP_INSERT)
+	{
+		if (stmts > 0)
+		{
+			shstat->stats.insert_count += stmts;
+			if (last_ts > shstat->stats.last_insert)
+				shstat->stats.last_insert = last_ts;
+		}
+		if (rows > 0)
+			shstat->stats.insert_rows += rows;
+	}
+	else
+	{
+		if (stmts > 0)
+		{
+			shstat->stats.update_count += stmts;
+			if (last_ts > shstat->stats.last_update)
+				shstat->stats.last_update = last_ts;
+		}
+		if (rows > 0)
+			shstat->stats.update_rows += rows;
+	}
+
+	pgstat_unlock_entry(entry_ref);
+	return true;
+}
+
+/*
+ * Flush one PgscLocalSlot into shared memory, clearing each column bit as soon
+ * as it is merged (or skipped at capacity). Returns true if any column could
+ * not be locked under nowait = true and remains in slot->words[].
+ */
+static bool
+pgsc_flush_local_slot(PgscLocalSlot *slot, bool nowait, bool *at_capacity)
+{
+	uint64		rel_prefix = ((uint64) slot->relid) << 16;
+	uint64		skip_inc = (slot->stmts > 0) ? (uint64) slot->stmts : 1;
+	int			nw = slot->nwords;
+
+	for (int w = 0; w < nw; w++)
+	{
+		bitmapword	cw = slot->words[w];
+		int			base;
+
+		if (cw == 0)
+			continue;
+
+		base = w * BITS_PER_BITMAPWORD + FirstLowInvalidHeapAttributeNumber;
+
+		while (cw != 0)
+		{
+			int			bitpos = bmw_rightmost_one_pos(cw);
+			bitmapword	mask = ((bitmapword) 1) << bitpos;
+			AttrNumber	attnum = (AttrNumber) (base + bitpos);
+
+			cw &= cw - 1;
+
+			if (likely(attnum > 0))
+			{
+				uint64		objid = rel_prefix | ((uint64) (uint16) attnum);
+				PgStat_EntryRef *entry_ref;
+
+				entry_ref = pgsc_get_or_create_entry_ref(slot->dboid, objid,
+														 at_capacity, skip_inc);
+				if (entry_ref != NULL &&
+					!pgsc_merge_single_op_shared(entry_ref, nowait,
+												 slot->op, slot->stmts,
+												 slot->rows, slot->last_ts))
+				{
+					/* Contended under nowait: leave bit set for retry */
+					continue;
+				}
+			}
+
+			slot->words[w] &= ~mask;
+		}
+	}
+
+	while (slot->nwords > 0 && slot->words[slot->nwords - 1] == 0)
+		slot->nwords--;
+
+	return (slot->nwords > 0);
+}
+
+/*
+ * Flush all dirty slots in FIFO insertion order. Returns true if any column
+ * could not be flushed due to nowait lock contention.
+ */
+static bool
+pgsc_flush_local_cache(bool nowait)
+{
+	bool		at_capacity;
+	bool		any_remaining = false;
+	int			out = 0;
+
+	if (pgsc_dirty_count == 0)
+		return false;
+
+	if (pgStatLocal.shared_hash == NULL)
+		return true;
+
+	pgsc_prepare_record_batch(&at_capacity);
+
+	for (int i = 0; i < pgsc_dirty_count; i++)
+	{
+		uint8		idx = pgsc_dirty_list[i];
+		PgscLocalSlot *slot = &pgsc_local_cache[idx];
+
+		if (slot->nwords == 0)
+			continue;
+
+		if (pgsc_flush_local_slot(slot, nowait, &at_capacity))
+		{
+			pgsc_dirty_list[out++] = idx;
+			any_remaining = true;
+		}
+	}
+
+	pgsc_dirty_count = out;
+	return any_remaining;
+}
+
+/*
+ * PgStat_KindInfo.flush_static_cb callback invoked by pgstat_report_stat()
+ * (periodic ~500 ms flush, pg_stat_force_next_flush(), and backend exit)
+ * whenever pgstat_report_fixed is set.
+ *
+ * Returns true if some stats could not be flushed (e.g. lock contention).
+ */
+static bool
+pgsc_flush_static_cb(bool nowait)
+{
+	if (pgsc_dirty_count == 0)
+		return false;
+
+	return pgsc_flush_local_cache(nowait);
+}
+
+/*
+ * Discard locally buffered entries matching a pg_stat_columns_reset() filter.
+ */
+static void
+pgsc_discard_local_matching(Oid dboid, Oid relid, AttrNumber attnum,
+							bool has_db, bool has_rel, bool has_att)
+{
+	int			out = 0;
+
+	if (pgsc_dirty_count == 0)
+		return;
+
+	if (!has_db && !has_rel && !has_att)
+	{
+		for (int i = 0; i < pgsc_dirty_count; i++)
+			pgsc_local_cache[pgsc_dirty_list[i]].nwords = 0;
+		pgsc_dirty_count = 0;
+		return;
+	}
+
+	for (int i = 0; i < pgsc_dirty_count; i++)
+	{
+		uint8		idx = pgsc_dirty_list[i];
+		PgscLocalSlot *slot = &pgsc_local_cache[idx];
+
+		if (slot->nwords == 0)
+			continue;
+
+		if ((!has_db || slot->dboid == dboid) &&
+			(!has_rel || slot->relid == relid))
+		{
+			if (!has_att)
+			{
+				slot->nwords = 0;
+				continue;
+			}
+
+			if (attnum > 0)
+			{
+				int			bit = attnum - FirstLowInvalidHeapAttributeNumber;
+				int			w = bit / BITS_PER_BITMAPWORD;
+
+				if (w >= 0 && w < slot->nwords)
+				{
+					slot->words[w] &= ~(((bitmapword) 1) << (bit % BITS_PER_BITMAPWORD));
+					while (slot->nwords > 0 && slot->words[slot->nwords - 1] == 0)
+						slot->nwords--;
+				}
+			}
+
+			if (slot->nwords == 0)
+				continue;
+		}
+
+		pgsc_dirty_list[out++] = idx;
+	}
+
+	pgsc_dirty_count = out;
+}
+
+/*
+ * Cold path for pgsc_local_record(): flush an evicted bucket (if occupied)
+ * and install a new coalesced slot.
+ */
+static pg_noinline void
+pgsc_local_record_miss(PgscLocalSlot *slot, uint32 idx,
+					   Oid dboid, Oid relid, uint8 op,
+					   bitmapword w0, const bitmapword *rest, int nw,
+					   int64 stmts, int64 rows, TimestampTz now)
+{
+	if (slot->nwords != 0)
+	{
+		/* Evict colliding slot into shared memory; idx stays in dirty_list */
+		if (pgStatLocal.shared_hash != NULL)
+		{
+			bool		at_capacity;
+
+			pgsc_prepare_record_batch(&at_capacity);
+			(void) pgsc_flush_local_slot(slot, false, &at_capacity);
+		}
+		else
+		{
+			slot->nwords = 0;
+		}
+	}
+	else
+	{
+		pgsc_dirty_list[pgsc_dirty_count++] = (uint8) idx;
+	}
+
+	slot->dboid = dboid;
+	slot->relid = relid;
+	slot->op = op;
+	slot->nwords = (uint8) nw;
+	slot->words[0] = w0;
+	for (int i = 1; i < nw; i++)
+		slot->words[i] = rest[i - 1];
+	for (int i = nw; i < PGSC_LOCAL_WORDS; i++)
+		slot->words[i] = 0;
+	slot->stmts = stmts;
+	slot->rows = rows;
+	slot->last_ts = (stmts > 0) ? now : 0;
+
+	pgstat_report_fixed = true;
+}
+
+/*
+ * O(1) hot path: coalesce a single-operation user-column bitmap into
+ * pgsc_local_cache without touching pgStatEntryRefHash or shared atomics.
+ */
+static inline void
+pgsc_local_record(Oid dboid, Oid relid, uint8 op,
+				  bitmapword w0, const bitmapword *rest, int nw,
+				  int64 stmts, int64 rows, TimestampTz now)
+{
+	uint32		idx = pgsc_local_hash(dboid, relid, op, w0, (uint8) nw);
+	PgscLocalSlot *slot = &pgsc_local_cache[idx];
+
+	if (likely(slot->nwords == (uint8) nw &&
+			   slot->relid == relid &&
+			   slot->dboid == dboid &&
+			   slot->op == op &&
+			   slot->words[0] == w0))
+	{
+		if (unlikely(nw > 1))
+		{
+			for (int i = 1; i < nw; i++)
+			{
+				if (slot->words[i] != rest[i - 1])
+				{
+					pgsc_local_record_miss(slot, idx, dboid, relid, op,
+										   w0, rest, nw, stmts, rows, now);
+					return;
+				}
+			}
+		}
+
+		slot->stmts += stmts;
+		slot->rows += rows;
+		if (stmts > 0 && now > slot->last_ts)
+			slot->last_ts = now;
+		return;
+	}
+
+	pgsc_local_record_miss(slot, idx, dboid, relid, op,
+						   w0, rest, nw, stmts, rows, now);
+}
+
+/*
+ * Direct shared-memory fallback for parallel workers (which send 'X' to the
+ * leader before proc_exit() runs pgstat_shutdown_hook()) and very wide tables
+ * exceeding PGSC_LOCAL_WORDS bitmap words.
+ */
+static pg_noinline void
+pgsc_flush_words_direct(Oid dboid, Oid relid,
+						const bitmapword *words, int nw,
+						uint8 op, int64 stmts, int64 rows,
+						TimestampTz now, bool is_worker)
+{
+	bool		at_capacity;
+	uint64		rel_prefix = ((uint64) relid) << 16;
+	int64		eff_stmts = is_worker ? 0 : stmts;
+	TimestampTz eff_ts = (eff_stmts > 0) ? now : 0;
+	uint64		skip_inc = (eff_stmts > 0) ? (uint64) eff_stmts : 1;
+
+	if (eff_stmts == 0 && rows <= 0)
+		return;
+
+	pgsc_prepare_record_batch(&at_capacity);
+
+	for (int w = 0; w < nw; w++)
+	{
+		bitmapword	cw = words[w];
+		int			base;
+
+		if (cw == 0)
+			continue;
+
+		base = w * BITS_PER_BITMAPWORD + FirstLowInvalidHeapAttributeNumber;
+
+		while (cw != 0)
+		{
+			int			bitpos = bmw_rightmost_one_pos(cw);
+			AttrNumber	attnum = (AttrNumber) (base + bitpos);
+
+			cw &= cw - 1;
+
+			if (likely(attnum > 0))
+			{
+				uint64		objid = rel_prefix | ((uint64) (uint16) attnum);
+				PgStat_EntryRef *entry_ref;
+
+				entry_ref = pgsc_get_or_create_entry_ref(dboid, objid,
+														 &at_capacity, skip_inc);
+				if (entry_ref != NULL)
+					(void) pgsc_merge_single_op_shared(entry_ref, false,
+													   op, eff_stmts, rows,
+													   eff_ts);
+			}
+		}
+	}
+}
+
+static inline void
+pgsc_record_one_attnum(Oid dboid, Oid relid, AttrNumber attnum,
+					   uint8 op, int64 stmts, int64 rows,
+					   TimestampTz now, bool is_worker)
+{
+	int			bit = attnum - FirstLowInvalidHeapAttributeNumber;
+	int			w = bit / BITS_PER_BITMAPWORD;
+
+	if (stmts == 0 && rows <= 0)
+		return;
+
+	if (likely(!is_worker && w < PGSC_LOCAL_WORDS))
+	{
+		bitmapword	words[PGSC_LOCAL_WORDS];
+
+		memset(words, 0, sizeof(bitmapword) * (w + 1));
+		words[w] = ((bitmapword) 1) << (bit % BITS_PER_BITMAPWORD);
+		pgsc_local_record(dboid, relid, op, words[0], words + 1, w + 1,
+						  stmts, rows, now);
+	}
+	else
+	{
+		bool		at_capacity;
+		int64		eff_stmts = is_worker ? 0 : stmts;
+		TimestampTz eff_ts = (eff_stmts > 0) ? now : 0;
+		uint64		skip_inc = (eff_stmts > 0) ? (uint64) eff_stmts : 1;
+		PgStat_EntryRef *entry_ref;
+
+		if (eff_stmts == 0 && rows <= 0)
 			return;
-		}
 
-#if PG_VERSION_NUM >= 190000
-		entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_COLUMNS, dboid,
-											  objid, NULL);
-#else
-		{
-			bool		created = false;
-
-			entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_COLUMNS, dboid,
-												  objid, &created);
-			if (created && pgsc_shared != NULL)
-			{
-				pg_atomic_fetch_add_u64(&pgsc_shared->count_gen, 1);
-				pg_atomic_fetch_add_u64(&pgsc_shared->entry_count, 1);
-			}
-		}
-#endif
+		pgsc_prepare_record_batch(&at_capacity);
+		entry_ref = pgsc_get_or_create_entry_ref(dboid,
+												 pgsc_pack_objid(relid, attnum),
+												 &at_capacity, skip_inc);
+		if (entry_ref != NULL)
+			(void) pgsc_merge_single_op_shared(entry_ref, false,
+											   op, eff_stmts, rows, eff_ts);
 	}
-	else if (entry_ref->pending == NULL)
+}
+
+/*
+ * Record a single column access/modification (used by COPY, whole-row
+ * expansion, and insert defaults).
+ */
+void
+pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
+					  int64 sel_stmts, int64 ins_stmts, int64 upd_stmts,
+					  int64 sel_rows, int64 ins_rows, int64 upd_rows,
+					  TimestampTz now)
+{
+	bool		is_worker;
+
+	if (!OidIsValid(dboid) || !OidIsValid(relid) || attnum <= 0)
+		return;
+
+	if (sel_stmts == 0 && ins_stmts == 0 && upd_stmts == 0 &&
+		sel_rows <= 0 && ins_rows <= 0 && upd_rows <= 0)
+		return;
+
+	is_worker = IsParallelWorker();
+
+	if (sel_stmts > 0 || sel_rows > 0)
+		pgsc_record_one_attnum(dboid, relid, attnum, PGSC_OP_SELECT,
+							   sel_stmts, sel_rows, now, is_worker);
+	if (ins_stmts > 0 || ins_rows > 0)
+		pgsc_record_one_attnum(dboid, relid, attnum, PGSC_OP_INSERT,
+							   ins_stmts, ins_rows, now, is_worker);
+	if (upd_stmts > 0 || upd_rows > 0)
+		pgsc_record_one_attnum(dboid, relid, attnum, PGSC_OP_UPDATE,
+							   upd_stmts, upd_rows, now, is_worker);
+}
+
+/*
+ * Record all columns in a single-operation Bitmapset (pure SELECT, pure
+ * INSERT, or pure UPDATE). Coalesces in O(1) in pgsc_local_cache on regular
+ * backends for tables with up to PGSC_LOCAL_WORDS bitmap words.
+ *
+ * Returns true if InvalidAttrNumber (whole-row reference) was present.
+ */
+bool
+pgsc_record_single_op_bms(Oid dboid, Oid relid,
+						  const Bitmapset *cols,
+						  PgscSingleOp op,
+						  int64 stmts, int64 rows,
+						  TimestampTz now)
+{
+	int			nw;
+	bitmapword	raw_w0;
+	bool		whole_row;
+	bool		is_worker;
+
+	if (unlikely(cols == NULL || !OidIsValid(dboid) || !OidIsValid(relid)))
+		return false;
+
+	nw = cols->nwords;
+	if (unlikely(nw <= 0 || (stmts == 0 && rows <= 0)))
+		return false;
+
+	raw_w0 = cols->words[0];
+	whole_row = ((raw_w0 & PGSC_WHOLE_ROW_MASK) != 0);
+	is_worker = IsParallelWorker();
+
+	if (likely(!is_worker && nw <= PGSC_LOCAL_WORDS))
 	{
-#if PG_VERSION_NUM >= 190000
-		entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_COLUMNS, dboid,
-											  objid, NULL);
-#else
-		{
-			bool		created = false;
+		bitmapword	w0 = raw_w0 & PGSC_USER_WORD0_MASK;
 
-			entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_COLUMNS, dboid,
-												  objid, &created);
-			if (created && pgsc_shared != NULL)
-			{
-				pg_atomic_fetch_add_u64(&pgsc_shared->count_gen, 1);
-				pg_atomic_fetch_add_u64(&pgsc_shared->entry_count, 1);
-			}
-		}
-#endif
+		if (nw > 1 || w0 != 0)
+			pgsc_local_record(dboid, relid, (uint8) op,
+							  w0, cols->words + 1, nw,
+							  stmts, rows, now);
+		return whole_row;
 	}
 
-	pending = (PgStat_ColumnPending *) entry_ref->pending;
+	pgsc_flush_words_direct(dboid, relid, cols->words, nw,
+							(uint8) op, stmts, rows, now, is_worker);
+	return whole_row;
+}
 
-	if (sel_stmts > 0)
-	{
-		pending->select_count += sel_stmts;
-		if (now > pending->last_select)
-			pending->last_select = now;
-	}
-	if (ins_stmts > 0)
-	{
-		pending->insert_count += ins_stmts;
-		if (now > pending->last_insert)
-			pending->last_insert = now;
-	}
-	if (upd_stmts > 0)
-	{
-		pending->update_count += upd_stmts;
-		if (now > pending->last_update)
-			pending->last_update = now;
-	}
-	if (sel_rows > 0)
-		pending->select_rows += sel_rows;
-	if (ins_rows > 0)
-		pending->insert_rows += ins_rows;
-	if (upd_rows > 0)
-		pending->update_rows += upd_rows;
+/*
+ * Record columns across up to three operation Bitmapsets (e.g. UPDATE ...
+ * WHERE, INSERT ... ON CONFLICT, MERGE) without bms_union() / bms_free().
+ */
+void
+pgsc_record_multi_op_bms(Oid dboid, Oid relid,
+						 const Bitmapset *sel_cols,
+						 const Bitmapset *ins_cols,
+						 const Bitmapset *upd_cols,
+						 int64 stmt_inc,
+						 int64 sel_rows, int64 ins_rows, int64 upd_rows,
+						 TimestampTz now,
+						 bool *wr_sel, bool *wr_ins, bool *wr_upd)
+{
+	*wr_sel = false;
+	*wr_ins = false;
+	*wr_upd = false;
+
+	if (unlikely(!OidIsValid(dboid) || !OidIsValid(relid)))
+		return;
+
+	if (sel_cols != NULL && (stmt_inc > 0 || sel_rows > 0))
+		*wr_sel = pgsc_record_single_op_bms(dboid, relid, sel_cols,
+											PGSC_OP_SELECT,
+											stmt_inc, sel_rows, now);
+	if (ins_cols != NULL && (stmt_inc > 0 || ins_rows > 0))
+		*wr_ins = pgsc_record_single_op_bms(dboid, relid, ins_cols,
+											PGSC_OP_INSERT,
+											stmt_inc, ins_rows, now);
+	if (upd_cols != NULL && (stmt_inc > 0 || upd_rows > 0))
+		*wr_upd = pgsc_record_single_op_bms(dboid, relid, upd_cols,
+											PGSC_OP_UPDATE,
+											stmt_inc, upd_rows, now);
 }
 
 /*
@@ -929,6 +1376,14 @@ pgsc_drop_column_stat_transactional(Oid dboid, Oid relid, AttrNumber attnum)
 		return;
 
 	pgsc_ensure_loaded();
+
+	/*
+	 * Push any locally buffered stats to shared memory before probing for an
+	 * existing entry so pgstat_drop_transactional() drops on COMMIT and
+	 * preserves on ROLLBACK even when the column has not yet flushed.
+	 */
+	if (pgsc_dirty_count > 0)
+		(void) pgsc_flush_local_cache(false);
 
 	/* Only enqueue a drop if an entry currently exists */
 	if (pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS, dboid, objid,
@@ -981,6 +1436,9 @@ pgsc_reset_stats(Oid dboid, Oid relid, AttrNumber attnum,
 {
 	pgstat_assert_is_up();
 	pgsc_ensure_loaded();
+
+	/* Discard matching buffered local entries so they cannot resurrect later */
+	pgsc_discard_local_matching(dboid, relid, attnum, has_db, has_rel, has_att);
 
 	if (has_db && has_rel && has_att)
 	{
@@ -1111,6 +1569,9 @@ pgsc_collect_stats(Oid filter_dboid, bool show_all_dbs,
 bool
 pgsc_has_any_entries_fast(void)
 {
+	if (pgsc_dirty_count > 0)
+		return true;
+
 	pgsc_ensure_loaded();
 
 #if PG_VERSION_NUM >= 190000

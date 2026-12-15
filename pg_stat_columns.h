@@ -18,6 +18,7 @@
 
 #include "access/attnum.h"
 #include "datatype/timestamp.h"
+#include "nodes/bitmapset.h"
 #include "pgstat.h"
 #include "utils/pgstat_internal.h"
 #include "utils/pgstat_kind.h"
@@ -116,6 +117,14 @@ pgsc_unpack_attnum(uint64 objid)
 	return (AttrNumber) (uint16) (objid & 0xFFFF);
 }
 
+/* Single-operation tag for pgsc_record_single_op_bms() */
+typedef enum PgscSingleOp
+{
+	PGSC_OP_SELECT = 0,
+	PGSC_OP_INSERT,
+	PGSC_OP_UPDATE,
+} PgscSingleOp;
+
 /* GUC defined in pg_stat_columns.c */
 extern int	pgsc_max;
 
@@ -125,6 +134,19 @@ extern void pgsc_record_column_op(Oid dboid, Oid relid, AttrNumber attnum,
 								  int64 sel_stmts, int64 ins_stmts, int64 upd_stmts,
 								  int64 sel_rows, int64 ins_rows, int64 upd_rows,
 								  TimestampTz now);
+extern bool pgsc_record_single_op_bms(Oid dboid, Oid relid,
+									  const Bitmapset *cols,
+									  PgscSingleOp op,
+									  int64 stmts, int64 rows,
+									  TimestampTz now);
+extern void pgsc_record_multi_op_bms(Oid dboid, Oid relid,
+									 const Bitmapset *sel_cols,
+									 const Bitmapset *ins_cols,
+									 const Bitmapset *upd_cols,
+									 int64 stmt_inc,
+									 int64 sel_rows, int64 ins_rows, int64 upd_rows,
+									 TimestampTz now,
+									 bool *wr_sel, bool *wr_ins, bool *wr_upd);
 extern void pgsc_drop_column_stat_transactional(Oid dboid, Oid relid, AttrNumber attnum);
 extern void pgsc_note_database_drop(void);
 extern void pgsc_reset_stats(Oid dboid, Oid relid, AttrNumber attnum,
