@@ -407,9 +407,9 @@ pgsc_load_stats_if_needed(void)
 				for (uint64 i = 0; i < hdr.nentries; i++)
 				{
 					PgscFileRecord rec;
-					PgStat_EntryRef *sr;
-					PgStatShared_Column *shstat;
-					bool		created = false;
+					PgStat_HashKey key;
+					PgStatShared_HashEntry *shhashent;
+					bool		found = false;
 
 					if (fread(&rec, sizeof(rec), 1, file) != 1)
 					{
@@ -427,19 +427,28 @@ pgsc_load_stats_if_needed(void)
 						pgsc_unpack_attnum(rec.objid) <= 0)
 						continue;
 
-					sr = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS,
-											  rec.dboid, rec.objid,
-											  true, &created);
-					if (sr != NULL)
-					{
-						pgstat_lock_entry(sr, false);
-						shstat = (PgStatShared_Column *) sr->shared_stats;
-						shstat->stats = rec.stats;
-						pgstat_unlock_entry(sr);
+					/*
+					 * Populate shared_hash directly via pgstat_init_entry()
+					 * (matching core's pgstat_read_statsfile) so checkpointer
+					 * does not pin local PgStat_EntryRef handles that delay
+					 * entry reclamation after subsequent resets or drops.
+					 */
+					memset(&key, 0, sizeof(key));
+					key.kind = PGSTAT_KIND_COLUMNS;
+					key.dboid = rec.dboid;
+					key.objid = rec.objid;
 
-						if (created)
-							loaded++;
+					shhashent = dshash_find_or_insert(pgStatLocal.shared_hash,
+													  &key, &found);
+					if (!found)
+					{
+						PgStatShared_Column *shstat = (PgStatShared_Column *)
+							pgstat_init_entry(PGSTAT_KIND_COLUMNS, shhashent);
+
+						shstat->stats = rec.stats;
+						loaded++;
 					}
+					dshash_release_lock(pgStatLocal.shared_hash, shhashent);
 				}
 			}
 
@@ -470,6 +479,17 @@ pgsc_load_stats_if_needed(void)
 		pg_atomic_write_u32(&pgsc_shared->load_state, 2);
 	}
 	PG_END_TRY();
+}
+
+static inline bool
+pgsc_stats_is_zero(const PgStat_ColumnStats *st)
+{
+	return (st->select_count == 0 &&
+			st->insert_count == 0 &&
+			st->update_count == 0 &&
+			st->select_rows == 0 &&
+			st->insert_rows == 0 &&
+			st->update_rows == 0);
 }
 
 /*
@@ -556,6 +576,9 @@ pgsc_shutdown_save(int code, Datum arg)
 		LWLockAcquire(&shstat->header.lock, LW_SHARED);
 		rec->stats = shstat->stats;
 		LWLockRelease(&shstat->header.lock);
+
+		if (pgsc_stats_is_zero(&rec->stats))
+			continue;
 
 		count++;
 	}
@@ -805,13 +828,18 @@ pgsc_get_or_create_entry_ref(Oid dboid, uint64 objid,
 		if (*at_capacity ||
 			pgstat_get_entry_count(PGSTAT_KIND_COLUMNS) >= (uint64) pgsc_max)
 #else
-		uint64		cur_count;
+		uint64		cur_count = pgsc_read_entry_count_fast();
 
-		if (pgsc_shared != NULL &&
+		/*
+		 * Only pay for a full shared_hash recount when entry_count appears
+		 * to have reached pgsc_max and drops may have freed space. While
+		 * entry_count < pgsc_max, entry_count_dirty (only set by drops)
+		 * guarantees the true live count is strictly <= entry_count < max.
+		 */
+		if (cur_count >= (uint64) pgsc_max &&
+			pgsc_shared != NULL &&
 			pg_atomic_read_u32(&pgsc_shared->entry_count_dirty) != 0)
 			cur_count = pgsc_recount_entries();
-		else
-			cur_count = pgsc_read_entry_count_fast();
 
 		if (cur_count >= (uint64) pgsc_max)
 #endif
@@ -897,15 +925,19 @@ pgsc_merge_single_op_shared(PgStat_EntryRef *entry_ref, bool nowait,
 }
 
 /*
- * Flush one PgscLocalSlot into shared memory, clearing each column bit as soon
- * as it is merged (or skipped at capacity). Returns true if any column could
- * not be locked under nowait = true and remains in slot->words[].
+ * Flush one PgscLocalSlot into shared memory using strictly create = false.
+ * Because pgsc_local_record_miss() already created the shared entries while
+ * the calling transaction held a lock on the table, a missing or dropped
+ * entry means the table, column, or stats entry was dropped/reset since the
+ * query ran and must be discarded rather than resurrected.
+ *
+ * Returns true if any column could not be locked under nowait = true and
+ * remains in slot->words[].
  */
 static bool
-pgsc_flush_local_slot(PgscLocalSlot *slot, bool nowait, bool *at_capacity)
+pgsc_flush_local_slot(PgscLocalSlot *slot, bool nowait)
 {
 	uint64		rel_prefix = ((uint64) slot->relid) << 16;
-	uint64		skip_inc = (slot->stmts > 0) ? (uint64) slot->stmts : 1;
 	int			nw = slot->nwords;
 
 	for (int w = 0; w < nw; w++)
@@ -931,9 +963,11 @@ pgsc_flush_local_slot(PgscLocalSlot *slot, bool nowait, bool *at_capacity)
 				uint64		objid = rel_prefix | ((uint64) (uint16) attnum);
 				PgStat_EntryRef *entry_ref;
 
-				entry_ref = pgsc_get_or_create_entry_ref(slot->dboid, objid,
-														 at_capacity, skip_inc);
+				entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_COLUMNS,
+												 slot->dboid, objid,
+												 false, NULL);
 				if (entry_ref != NULL &&
+					!entry_ref->shared_entry->dropped &&
 					!pgsc_merge_single_op_shared(entry_ref, nowait,
 												 slot->op, slot->stmts,
 												 slot->rows, slot->last_ts))
@@ -960,7 +994,6 @@ pgsc_flush_local_slot(PgscLocalSlot *slot, bool nowait, bool *at_capacity)
 static bool
 pgsc_flush_local_cache(bool nowait)
 {
-	bool		at_capacity;
 	bool		any_remaining = false;
 	int			out = 0;
 
@@ -970,7 +1003,7 @@ pgsc_flush_local_cache(bool nowait)
 	if (pgStatLocal.shared_hash == NULL)
 		return true;
 
-	pgsc_prepare_record_batch(&at_capacity);
+	pgsc_ensure_loaded();
 
 	for (int i = 0; i < pgsc_dirty_count; i++)
 	{
@@ -980,7 +1013,7 @@ pgsc_flush_local_cache(bool nowait)
 		if (slot->nwords == 0)
 			continue;
 
-		if (pgsc_flush_local_slot(slot, nowait, &at_capacity))
+		if (pgsc_flush_local_slot(slot, nowait))
 		{
 			pgsc_dirty_list[out++] = idx;
 			any_remaining = true;
@@ -1067,9 +1100,24 @@ pgsc_discard_local_matching(Oid dboid, Oid relid, AttrNumber attnum,
 	pgsc_dirty_count = out;
 }
 
+static void
+pgsc_dirty_list_remove(uint8 idx)
+{
+	for (int i = 0; i < pgsc_dirty_count; i++)
+	{
+		if (pgsc_dirty_list[i] == idx)
+		{
+			pgsc_dirty_list[i] = pgsc_dirty_list[--pgsc_dirty_count];
+			return;
+		}
+	}
+}
+
 /*
- * Cold path for pgsc_local_record(): flush an evicted bucket (if occupied)
- * and install a new coalesced slot.
+ * Cold path for pgsc_local_record(): flush an evicted bucket (if occupied),
+ * ensure shared pgstats entries exist while the calling transaction still
+ * holds table locks (preventing dropped tables/columns from resurrecting on
+ * delayed flush), and install a new coalesced slot.
  */
 static pg_noinline void
 pgsc_local_record_miss(PgscLocalSlot *slot, uint32 idx,
@@ -1077,35 +1125,83 @@ pgsc_local_record_miss(PgscLocalSlot *slot, uint32 idx,
 					   bitmapword w0, const bitmapword *rest, int nw,
 					   int64 stmts, int64 rows, TimestampTz now)
 {
-	if (slot->nwords != 0)
-	{
-		/* Evict colliding slot into shared memory; idx stays in dirty_list */
-		if (pgStatLocal.shared_hash != NULL)
-		{
-			bool		at_capacity;
+	bool		was_in_dirty_list = (slot->nwords != 0);
+	bool		at_capacity;
+	uint64		rel_prefix = ((uint64) relid) << 16;
+	uint64		skip_inc = (stmts > 0) ? (uint64) stmts : 1;
+	bitmapword	created[PGSC_LOCAL_WORDS];
+	int			created_nw = 0;
 
-			pgsc_prepare_record_batch(&at_capacity);
-			(void) pgsc_flush_local_slot(slot, false, &at_capacity);
-		}
-		else
-		{
-			slot->nwords = 0;
-		}
-	}
-	else
+	if (was_in_dirty_list)
 	{
-		pgsc_dirty_list[pgsc_dirty_count++] = (uint8) idx;
+		/* Evict colliding slot into shared memory before reusing bucket */
+		if (pgStatLocal.shared_hash != NULL)
+			(void) pgsc_flush_local_slot(slot, false);
+		else
+			slot->nwords = 0;
 	}
+
+	if (pgStatLocal.shared_hash == NULL)
+	{
+		if (was_in_dirty_list)
+			pgsc_dirty_list_remove((uint8) idx);
+		return;
+	}
+
+	memset(created, 0, sizeof(created));
+	pgsc_prepare_record_batch(&at_capacity);
+
+	for (int w = 0; w < nw; w++)
+	{
+		bitmapword	cw = (w == 0) ? w0 : rest[w - 1];
+		int			base;
+
+		if (cw == 0)
+			continue;
+
+		base = w * BITS_PER_BITMAPWORD + FirstLowInvalidHeapAttributeNumber;
+
+		while (cw != 0)
+		{
+			int			bitpos = bmw_rightmost_one_pos(cw);
+			bitmapword	mask = ((bitmapword) 1) << bitpos;
+			AttrNumber	attnum = (AttrNumber) (base + bitpos);
+
+			cw &= cw - 1;
+
+			if (likely(attnum > 0))
+			{
+				uint64		objid = rel_prefix | ((uint64) (uint16) attnum);
+
+				if (pgsc_get_or_create_entry_ref(dboid, objid,
+												 &at_capacity, skip_inc) != NULL)
+				{
+					created[w] |= mask;
+					if (w + 1 > created_nw)
+						created_nw = w + 1;
+				}
+			}
+		}
+	}
+
+	if (created_nw == 0)
+	{
+		/* All columns skipped due to pg_stat_columns.max; keep bucket empty */
+		slot->nwords = 0;
+		if (was_in_dirty_list)
+			pgsc_dirty_list_remove((uint8) idx);
+		return;
+	}
+
+	if (!was_in_dirty_list)
+		pgsc_dirty_list[pgsc_dirty_count++] = (uint8) idx;
 
 	slot->dboid = dboid;
 	slot->relid = relid;
 	slot->op = op;
-	slot->nwords = (uint8) nw;
-	slot->words[0] = w0;
-	for (int i = 1; i < nw; i++)
-		slot->words[i] = rest[i - 1];
-	for (int i = nw; i < PGSC_LOCAL_WORDS; i++)
-		slot->words[i] = 0;
+	slot->nwords = (uint8) created_nw;
+	for (int i = 0; i < PGSC_LOCAL_WORDS; i++)
+		slot->words[i] = created[i];
 	slot->stmts = stmts;
 	slot->rows = rows;
 	slot->last_ts = (stmts > 0) ? now : 0;
@@ -1553,6 +1649,9 @@ pgsc_collect_stats(Oid filter_dboid, bool show_all_dbs,
 		LWLockAcquire(&shstat->header.lock, LW_SHARED);
 		dst->stats = shstat->stats;
 		LWLockRelease(&shstat->header.lock);
+
+		if (pgsc_stats_is_zero(&dst->stats))
+			continue;
 
 		count++;
 	}

@@ -11,7 +11,7 @@ A PostgreSQL 18+ C extension that tracks per column `SELECT`, `INSERT`, and `UPD
   * `ExecutorFinish_hook` and `ProcessUtility_hook` maintain `nesting_level` so statements inside `CALL`, `DO` blocks, and `AFTER` triggers are properly treated as nested under `track = 'top'`, while preserving top level tracking for `EXECUTE`, cursor `FETCH`/`MOVE`, `CREATE TABLE AS`, `REFRESH MATERIALIZED VIEW`, `EXPLAIN ANALYZE`, and `COPY (SELECT ...) TO`, tracking relation targeted `COPY FROM`/`COPY TO`, and capturing rows produced by unconsumed data-modifying CTEs (`ExecPostprocessPlan`).
   * Parallel workers inherit the leader's tracking decision via a shared per backend flag and record their own row deltas without inflating statement counts or timestamps.
 * **User tables only:** Tracks ordinary tables (`'r'`) and partitioned tables (`'p'`). Excludes views, sequences, indexes, TOAST, and system catalogs (unless `pg_stat_columns.track_catalogs = on`). Queries through user views credit the underlying user table's columns directly.
-* **Transactional cleanup:** Hooks `object_access_hook` (`OAT_DROP`) and calls `pgstat_drop_transactional()` so `ALTER TABLE ... DROP COLUMN` and `DROP TABLE` clean up stats on commit (and preserve them on rollback).
+* **Transactional cleanup:** Hooks `object_access_hook` (`OAT_DROP`) and calls `pgstat_drop_transactional()` so `ALTER TABLE ... DROP COLUMN` and `DROP TABLE` clean up stats on commit (and preserve them on rollback), while delayed local-cache flushes discard counts for dropped columns/tables rather than resurrecting orphan entries.
 
 ## Build & Install
 
@@ -48,7 +48,7 @@ Because `pg_stat_columns` always stores its persistence file separately at `$PGD
 
 ## Running Tests & Benchmarks
 
-* **Regression, streaming replica, persistence & uninstall tests** (`pg_regress` against `expected/pg_stat_columns.out` on primary and `expected/pg_stat_columns_replica.out` on a hot-standby streaming replica, plus clean restart persistence on both primary and replica, capacity/`DROP` recovery, and 1 step uninstall checks in a temporary PG 18+ cluster, no global install required):
+* **Regression, streaming replica, persistence & uninstall tests** (`pg_regress` against `expected/pg_stat_columns.out` on primary and `expected/pg_stat_columns_replica.out` on a hot-standby streaming replica, plus clean restart persistence on both primary and replica, cross-backend `DROP COLUMN`/`DROP TABLE` delayed-flush race checks, capacity/`DROP` recovery, and 1 step uninstall checks in a temporary PG 18+ cluster, no global install required):
   ```bash
   ./run_tests.sh
   # Or target a specific PostgreSQL version (e.g. PG 18):
@@ -86,11 +86,12 @@ Measured sequentially on **Google Compute Engine `n2-standard-8` (8 vCPUs Intel 
   * Default `pg_stat_columns.max = 10000`: **~2 MB** max shared memory.
   * `pg_stat_columns.max = 100000`: **~20 MB** max shared memory.
   * `pg_stat_columns.max` is a **soft, cluster wide** limit (concurrent backends can slightly race past it, and entries across all databases count toward it). Once reached, existing entries keep updating while untracked keys are cached locally as skipped (avoiding repeated shared `dshash` locks) and counted in `pg_stat_columns_info().skipped`.
-* **Per backend local memory:** Fixed **18 KB** static coalescing cache (256 slots × 72 bytes; up to ~248 columns per bitmap, `pending_size = 0` so no per column `PgStat_ColumnPending` allocations are created) plus a 4 KB local skipped key cache and lightweight `PgStat_EntryRef` handles populated only on flush.
+* **Per backend local memory:** Fixed **18 KB** direct-mapped coalescing cache (256 slots × 72 bytes; up to ~248 columns per bitmap, `pending_size = 0` so no per column `PgStat_ColumnPending` allocations are created) plus a 4 KB local skipped key cache and lightweight `PgStat_EntryRef` handles populated on first cache miss.
 * **On disk stats file (`pg_stat/pg_stat_columns.stat`):** ~88 bytes per tracked column (~0.9 MB per 10,000 columns), persisted on clean shutdown and unlinked on startup (discarded on crash recovery, matching core `pgstat.stat` semantics).
 * **Lock contention:**
-  * **Query execution:** Zero shared memory locks, zero shared atomics, and zero `pgStatEntryRefHash` probes in steady state (updates coalesce directly in the backend local 256 slot cache; only parallel workers, cache bucket evictions, and tables wider than ~248 columns touch `pgstats` immediately).
-  * **Stats flush:** Per entry `LWLock` acquired only during periodic `pgstat_report_stat()` flushes (~500 ms interval at transaction end), using `nowait = true` on the first pass so contended entries never stall backends.
+  * **Query execution (cache hit):** Zero shared memory locks, zero shared atomics, and zero `pgStatEntryRefHash` probes while updates coalesce in an occupied local cache slot.
+  * **Cache miss / slot eviction:** On first-time slot fill (while the transaction holds table locks), the backend ensures the shared `dshash` entries exist (`pgstat_get_entry_ref`); if a direct-mapped cache bucket collides with another occupied slot, the evicted slot is flushed synchronously (`nowait = false`) before reuse. Parallel workers and tables wider than ~248 columns write directly.
+  * **Periodic stats flush:** Per entry `LWLock` acquired during `pgstat_report_stat()` flushes (~500 ms interval at transaction end), using `nowait = true` on the first pass so contended entries never stall backends.
   * **Reading `pg_stat_columns`:** Briefly takes shared `dshash` partition locks while copying stats structs into backend local memory, then releases all locks before joining `pg_class` / `pg_attribute`.
 
 ## Views & Functions

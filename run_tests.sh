@@ -112,6 +112,79 @@ if [ "$ENTRY_COUNT" != "2" ]; then
 fi
 echo "Persistence test PASSED"
 
+echo "=== Testing cross-backend DROP COLUMN & DROP TABLE races (no orphan resurrection on delayed flush) ==="
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE TABLE drop_race_tbl (a int, b int, c int);
+INSERT INTO drop_race_tbl VALUES (1, 2, 3);
+SELECT pg_stat_columns_reset();
+SQL
+
+# Part 1: DROP COLUMN race — Backend A queries (a, b) with delayed flush while
+# Backend B drops column b. On flush, 'a' must survive and dropped 'b' must not resurrect.
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL' &
+SELECT pg_stat_force_next_flush();
+SELECT 1;
+SELECT a, b FROM drop_race_tbl;
+SELECT pg_sleep(1.5);
+SELECT pg_stat_force_next_flush();
+SELECT 1;
+SQL
+RACE_PID=$!
+
+sleep 0.3
+PRE_DROP_COL_ROWS=$("$PG_BIN/psql" -At -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "SELECT count(*) FROM pg_stat_columns(false);")
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "ALTER TABLE drop_race_tbl DROP COLUMN b;" >/dev/null
+wait "$RACE_PID"
+
+RACE_COL_OUT=$("$PG_BIN/psql" -At -F '|' -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+SELECT
+    (SELECT count(*) FROM pg_stat_columns(false)),
+    (SELECT coalesce(string_agg(attnum::text || ':' || select_count::text, ',' ORDER BY attnum), '')
+     FROM pg_stat_columns(false)),
+    (SELECT entry_count FROM pg_stat_columns_info());
+SQL
+)
+if [ "$PRE_DROP_COL_ROWS" != "0" ] || [ "$RACE_COL_OUT" != "1|1:1|1" ]; then
+    echo "FAIL: cross-backend DROP COLUMN race failed (pre_drop=$PRE_DROP_COL_ROWS, post=$RACE_COL_OUT, expected pre_drop=0 and post=1|1:1|1)"
+    exit 1
+fi
+
+# Part 2: DROP TABLE race starting from entry_count = 0 — Backend A queries (a, c)
+# with delayed flush while Backend B drops drop_race_tbl. Zero orphans must remain.
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "SELECT pg_stat_columns_reset();" >/dev/null
+
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL' &
+SELECT pg_stat_force_next_flush();
+SELECT 1;
+SELECT a, c FROM drop_race_tbl;
+SELECT pg_sleep(1.5);
+SELECT pg_stat_force_next_flush();
+SELECT 1;
+SQL
+RACE_PID=$!
+
+sleep 0.3
+PRE_DROP_TBL_ROWS=$("$PG_BIN/psql" -At -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "SELECT count(*) FROM pg_stat_columns(false);")
+"$PG_BIN/psql" -P pager=off -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "DROP TABLE drop_race_tbl;" >/dev/null
+wait "$RACE_PID"
+
+RACE_TBL_OUT=$("$PG_BIN/psql" -At -F '|' -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+SELECT
+    (SELECT count(*) FROM pg_stat_columns(false)),
+    (SELECT entry_count FROM pg_stat_columns_info());
+SQL
+)
+if [ "$PRE_DROP_TBL_ROWS" != "0" ] || [ "$RACE_TBL_OUT" != "0|0" ]; then
+    echo "FAIL: cross-backend DROP TABLE race failed (pre_drop=$PRE_DROP_TBL_ROWS, post=$RACE_TBL_OUT, expected pre_drop=0 and post=0|0)"
+    exit 1
+fi
+echo "Cross-backend DROP COLUMN & DROP TABLE race tests PASSED"
+
 echo "=== Testing pg_stat_columns.max, skipped counter, and commit-time DROP recovery ==="
 CAP_OUT=$("$PG_BIN/psql" -At -F '|' -h "$TEST_ROOT/sock" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 ALTER SYSTEM SET pg_stat_columns.max = 100;

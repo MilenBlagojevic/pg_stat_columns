@@ -47,6 +47,7 @@
 #include "utils/acl.h"
 #include "utils/guc.h"
 #include "utils/rel.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 
@@ -1662,27 +1663,29 @@ pgsc_object_access(ObjectAccessType access,
 	}
 	else if (subId == 0)
 	{
-		/* Only scan attributes for trackable table kinds (skip indexes, sequences, TOAST) */
-		Relation	rel = try_relation_open(objectId, AccessShareLock);
+		/*
+		 * Use a single RELOID syscache lookup instead of try_relation_open()
+		 * so DROP SCHEMA ... CASCADE skips indexes, sequences, TOAST tables,
+		 * and views cheaply without opening relations.
+		 */
+		HeapTuple	tp = SearchSysCache1(RELOID, ObjectIdGetDatum(objectId));
 
-		if (rel != NULL)
+		if (HeapTupleIsValid(tp))
 		{
-			char		relkind = rel->rd_rel->relkind;
+			Form_pg_class cls = (Form_pg_class) GETSTRUCT(tp);
+			char		relkind = cls->relkind;
+			int			natts = cls->relnatts;
 
-			if (relkind == RELKIND_RELATION || relkind == RELKIND_PARTITIONED_TABLE)
+			ReleaseSysCache(tp);
+
+			if (relkind == RELKIND_RELATION ||
+				relkind == RELKIND_PARTITIONED_TABLE)
 			{
-				TupleDesc	tupdesc = RelationGetDescr(rel);
-
-				for (int i = 0; i < tupdesc->natts; i++)
-				{
-					Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-
+				for (AttrNumber attnum = 1; attnum <= natts; attnum++)
 					pgsc_drop_column_stat_transactional(MyDatabaseId,
 														objectId,
-														attr->attnum);
-				}
+														attnum);
 			}
-			relation_close(rel, AccessShareLock);
 		}
 	}
 }
